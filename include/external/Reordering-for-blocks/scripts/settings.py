@@ -293,9 +293,14 @@ PERMS = {
     'SB_gray':         {'display': 'Gray',     'color': PALETTE[4]},
     'SB_metis':        {'display': 'Metis',    'color': PALETTE[5]},
     'SB_patoh':        {'display': 'PaToH',    'color': PALETTE[6]},
+    'KAHYPAR_reorder': {'display': 'KaHyPar',  'color': '#7B4B94'},
     'SB_slashburn':    {'display': 'SlashBurn', 'color': PALETTE[7]},
     'SPARTA_reorder':  {'display': 'SPARTA',   'color': PALETTE[8]},
     'CLUB_reorder':    {'display': 'CLUB',     'color': PALETTE[9]},
+    # Two-sided HALO (row + column perms, OPMH + radix + guarded SPA pack)
+    # -> evaluated with --perm-type ASYMMETRIC. Kept next to CLUB_reorder so
+    # the two sit together in legends and tables.
+    'HALO_reorder':    {'display': 'HALO',     'color': '#00A676'},
     # Two-sided CLUB (row + column perms) -> evaluated with --perm-type
     # ASYMMETRIC. Kept next to CLUB_reorder so the two variants sit together
     # in legends and tables.

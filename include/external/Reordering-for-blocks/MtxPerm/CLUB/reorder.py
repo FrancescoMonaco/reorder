@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-CLUB reordering wrapper.
+CLUB & HALO reordering CLI wrapper.
 
-Loads a Matrix Market file, runs one of the C++ CLUB implementations
+Loads a Matrix Market file, runs one of the C++ CLUB / HALO implementations
 (see TECHNIQUE below; default "classic" = two-sided alternating reordering),
-and writes the resulting row permutation as a 1-based .perm file.
+and writes the resulting permutation as a 1-based .perm file.
 """
 
 import argparse
@@ -27,10 +27,11 @@ try:
         multilevel_mask,
         hybrid,
         halo,
+        halo_partition,
     )
 except ImportError as exc:
     print(
-        "Error: could not import reorder._reorder_impl. "
+        "Error: could not import CLUB._reorder_impl. "
         "Build the CMake target before running CLUB/reorder.py.",
         file=sys.stderr,
     )
@@ -42,42 +43,79 @@ except ImportError as exc:
 #                   lexicographic clustering (multilevel_mask)
 #   "hybrid"      - 3-stage hybrid reordering (reorder_hybrid): IDF-filtered
 #                   MinHash micro-clustering + weighted bipartite macro-RCM +
-#                   SIMD Jaccard slab packing. Tune with --w-block/--lookahead/
-#                   --hub-frac; --w is the sketch window (shared with classic).
-#   "halo"        - HALO rectangular reordering (halo): adaptive hub peel +
-#                   OPMH sketch + parallel radix + guarded SPA pack, columns
-#                   first then rows. Writes a TWO-LINE (row, col) perm file.
-#                   Tune with --b/--k/--w (lookahead)/--lambda/--hub-frac.
+#                   SIMD Jaccard slab packing.
+#   "halo"        - HALO-Block (Algorithm 1): hub-decoupled Bottom-K priority
+#                   sketching + wavefront traversal + size-scaled Best-Fit
+#                   multi-stripe packing. Writes 1-line perm when row==col perm
+#                   on square matrices, otherwise a 2-line (row, col) perm file.
+#   "halo-part"   - HALO-Part (Algorithm 2): Bottom-K Max-Affinity Community
+#                   Ordering + dyadic live-gain FM bisection + cut-guarded
+#                   nonzero equilibration.
 TECHNIQUE = "classic"
+
+
+def _save_and_report_halo(
+    tag: str,
+    out: dict,
+    matrix_shape: tuple[int, int],
+    output_path: Path,
+    t0: float,
+    verbose: bool,
+) -> None:
+    row_perm = np.asarray(out["row_perm"])
+    col_perm = np.asarray(out["col_perm"]) if len(out["col_perm"]) else None
+    if len(row_perm) != matrix_shape[0]:
+        raise RuntimeError(
+            f"Row perm length ({len(row_perm)}) does not match rows ({matrix_shape[0]})"
+        )
+    if col_perm is not None and len(col_perm) != matrix_shape[1]:
+        raise RuntimeError(
+            f"Col perm length ({len(col_perm)}) does not match cols ({matrix_shape[1]})"
+        )
+    if (
+        matrix_shape[0] == matrix_shape[1]
+        and col_perm is not None
+        and np.array_equal(row_perm, col_perm)
+    ):
+        col_perm = None
+    save_two_sided_permutation(output_path, row_perm, col_perm)
+    reorder_ms = (time.perf_counter() - t0) * 1000
+    print(f"<Timer>[reordering] {reorder_ms:.6f} ms")
+    print(
+        f"[{tag}] tau_row={out['tau_row']} tau_col={out['tau_col']} "
+        f"core_rows={out['n_core_rows']} core_cols={out['n_core_cols']} "
+        f"ntiles={out['ntiles']} min_blocks={out['min_tile_blocks']} "
+        f"psi={out['psi']:.4f} delta_hw={out['delta_hw']:.4f} "
+        f"sketch_ms={out['sketch_ms']:.2f} wave_ms={out['wave_ms']:.2f} "
+        f"pack_ms={out['pack_ms']:.2f} cpp_ms={out['endtoend_ms']:.2f}"
+    )
+    if verbose:
+        print(f"Permutation saved to {output_path}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate CLUB reordering permutation for sparse matrices",
+        description="Generate CLUB / HALO reordering permutation for sparse matrices",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("matrix_path", help="Path to Matrix Market file")
     parser.add_argument("output_path", help="Path to save permutation file")
-    parser.add_argument("--w", type=int, default=4, help="Sketch window size")
+    parser.add_argument("--w", type=int, default=4, help="Sketch window size (CLUB)")
     parser.add_argument(
         "--max-iters",
         type=int,
         default=4,
-        help="Maximum number of alternating row/column passes",
+        help="Maximum number of alternating row/column passes (CLUB classic)",
     )
     parser.add_argument(
         "--technique",
         type=str,
         default=None,
-        choices=["classic", "multilevel", "hybrid", "halo"],
+        choices=["classic", "multilevel", "hybrid", "halo", "halo-part"],
         help=(
-            "Reordering technique to use. Overrides the module-level "
-            "TECHNIQUE variable: 'classic' (two-sided alternating reorder2), "
-            "'multilevel' (multi-resolution sketch + lexicographic "
-            "clustering), 'hybrid' (3-stage reorder_hybrid: MinHash "
-            "micro-clustering + bipartite macro-RCM + SIMD Jaccard slab "
-            "packing), 'halo' (rectangular HALO: adaptive hub peel + OPMH + "
-            "radix + guarded SPA pack, columns then rows, two-line perm)"
+            "Reordering technique to use. Overrides TECHNIQUE: "
+            "'classic', 'multilevel', 'hybrid', 'halo' (Algorithm 1 HALO-Block), "
+            "or 'halo-part' (Algorithm 2 HALO-Part)."
         ),
     )
     parser.add_argument(
@@ -89,35 +127,159 @@ def main() -> None:
     parser.add_argument(
         "--lookahead",
         type=int,
-        default=64,
-        help="SIMD Jaccard slab-packing lookahead C for 'hybrid'",
+        default=None,
+        help="Lookahead window (default: 64 for 'hybrid', 16 for 'halo' GuardedSPA)",
     )
     parser.add_argument(
         "--hub-frac",
         type=float,
-        default=0.05,
-        help="Hub-window fraction for 'hybrid' (windows touched by > frac*n rows are hubs)",
+        default=None,
+        help=(
+            "Top-fraction hub cutoff (default: 0.05 for 'hybrid', 0.005 for "
+            "'halo'/'halo-part'; set 0.0 to disable hub filtering in HALO)"
+        ),
     )
+
+    # ---- HALO / HALO-Part unified parameters (Plan.md Section 5) ----
     parser.add_argument(
         "--b",
         type=int,
         default=8,
-        choices=[4, 8],
+        choices=[4, 8, 16],
         help="HALO hardware tile dimension b (power of two)",
     )
     parser.add_argument(
         "--k",
         type=int,
+        default=8,
+        choices=[4, 8, 16, 32],
+        help="HALO Bottom-K sketch capacity K",
+    )
+    parser.add_argument(
+        "--sketch-type",
+        type=str,
+        default="BottomKFractional",
+        choices=[
+            "BottomKFractional",
+            "BottomKUnweighted",
+            "Sketch128Legacy",
+            "None",
+            "fractional",
+            "unweighted",
+            "sketch128",
+            "none",
+        ],
+        help="HALO sketch oracle type (Algorithm 1 & 2 / Ablation 1)",
+    )
+    parser.add_argument(
+        "--pack-mode",
+        type=str,
+        default="BottomKBestFit",
+        choices=[
+            "BottomKBestFit",
+            "GuardedSPA",
+            "ExactSPABestFit",
+            "None",
+            "bottomk",
+            "guarded_spa",
+            "exact_spa",
+            "none",
+        ],
+        help="HALO stripe packing mode (Algorithm 1 / Ablation 3)",
+    )
+    parser.add_argument(
+        "--m-open",
+        type=int,
         default=16,
-        choices=[8, 16],
-        help="HALO OPMH sketch bins K (power of two)",
+        help="HALO Best-Fit open stripe pool size M_open (1..64)",
+    )
+    parser.add_argument(
+        "--open-theta",
+        type=float,
+        default=0.15,
+        help="HALO occupancy-scaled open-stripe threshold theta / (|R| + 1)",
+    )
+    parser.add_argument(
+        "--score-by-jaccard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Score Best-Fit stripes by normalized Jaccard W_I/W_U (vs raw W_I)",
+    )
+    parser.add_argument(
+        "--precompress-tiles",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Stage-2 stripe-coherent column tile refinement in HALO-Block",
     )
     parser.add_argument(
         "--lambda-guard",
         type=float,
         default=0.5,
-        help="HALO guard slack lambda in [0,1]",
+        help="HALO GuardedSPA slack lambda in [0,1]",
     )
+    parser.add_argument(
+        "--part-levels",
+        type=int,
+        default=6,
+        help="HALO-Part dyadic bisection depth L (k = 2^L blocks)",
+    )
+    parser.add_argument(
+        "--fm-passes",
+        type=int,
+        default=5,
+        help="HALO-Part FM refinement passes per level (0 = Affinity Order Only)",
+    )
+    parser.add_argument(
+        "--part-eps",
+        type=float,
+        default=0.05,
+        help="HALO-Part target overall nonzero imbalance epsilon",
+    )
+    parser.add_argument(
+        "--max-bal-penalty",
+        type=int,
+        default=6,
+        help="HALO-Part max cut penalty allowed in Phase-B equilibration (<0 disables Phase-B)",
+    )
+    parser.add_argument(
+        "--strict-nnz-balance",
+        action="store_true",
+        default=False,
+        help="HALO-Part legacy unguarded Phase-B equilibration (min_g=-100000, Ablation 5)",
+    )
+    parser.add_argument(
+        "--symmetric",
+        action="store_true",
+        default=False,
+        help="Trust caller that square matrix is structurally symmetric (skip exact check)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0x243F6A8885A308D3,
+        help="64-bit hash seed for HALO priority sketches",
+    )
+
+    # ---- Legacy CLI aliases kept so existing SbatchMan YAMLs stay compatible ----
+    parser.add_argument(
+        "--use-bottomk-pack",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--bottomk-m-open",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--fractional-weights",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
+    )
+
     parser.add_argument("--quiet", action="store_true", help="Suppress progress messages")
 
     args = parser.parse_args()
@@ -133,6 +295,13 @@ def main() -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     technique = args.technique if args.technique is not None else TECHNIQUE
+
+    # Resolve shared flags with technique-appropriate defaults
+    lookahead_hybrid = args.lookahead if args.lookahead is not None else 64
+    lookahead_halo = args.lookahead if args.lookahead is not None else 16
+    hub_frac_hybrid = args.hub_frac if args.hub_frac is not None else 0.05
+    hub_frac_halo = args.hub_frac if args.hub_frac is not None else 0.005
+    m_open = args.bottomk_m_open if args.bottomk_m_open is not None else args.m_open
 
     try:
         if verbose:
@@ -152,50 +321,61 @@ def main() -> None:
             perm = multilevel_mask(str(matrix_path), [32, 16, 4, 1])
         elif technique == "hybrid":
             perm = hybrid(
-                str(matrix_path), args.w, args.w_block, args.lookahead, args.hub_frac
+                str(matrix_path),
+                args.w,
+                args.w_block,
+                lookahead_hybrid,
+                hub_frac_hybrid,
             )
         elif technique == "halo":
             out = halo(
                 str(matrix_path),
-                args.b,
-                args.k,
-                args.lookahead,
-                args.lambda_guard,
-                args.hub_frac,
+                b=args.b,
+                K=args.k,
+                W=lookahead_halo,
+                lambda_guard=args.lambda_guard,
+                hub_frac=hub_frac_halo,
+                sketch_type=args.sketch_type,
+                pack_mode=args.pack_mode,
+                M_open=m_open,
+                open_theta=args.open_theta,
+                score_by_jaccard=args.score_by_jaccard,
+                precompress_tiles=args.precompress_tiles,
+                partition_mode=False,
+                part_levels=args.part_levels,
+                fm_passes=args.fm_passes,
+                part_eps=args.part_eps,
+                max_bal_penalty=args.max_bal_penalty,
+                strict_nnz_balance=args.strict_nnz_balance,
+                symmetric=args.symmetric,
+                seed=args.seed,
             )
-            row_perm = np.asarray(out["row_perm"])
-            col_perm = np.asarray(out["col_perm"]) if len(out["col_perm"]) else None
-            if len(row_perm) != matrix.shape[0]:
-                raise RuntimeError(
-                    f"Row perm length ({len(row_perm)}) does not match rows ({matrix.shape[0]})"
-                )
-            if col_perm is not None and len(col_perm) != matrix.shape[1]:
-                raise RuntimeError(
-                    f"Col perm length ({len(col_perm)}) does not match cols ({matrix.shape[1]})"
-                )
-            if (
-                matrix.shape[0] == matrix.shape[1]
-                and col_perm is not None
-                and np.array_equal(row_perm, col_perm)
-            ):
-                # Symmetric PAP^T case: row and col perms coincide, so store
-                # the legacy single-line file. It evaluates identically under
-                # ROW / SYMMETRIC / ASYMMETRIC loaders and confronts CLUB and
-                # the other single-line algorithms in the same tables.
-                col_perm = None
-            save_two_sided_permutation(output_path, row_perm, col_perm)
-            reorder_ms = (time.perf_counter() - t0) * 1000
-            print(f"<Timer>[reordering] {reorder_ms:.6f} ms")
-            print(
-                f"[halo] tau_row={out['tau_row']} tau_col={out['tau_col']} "
-                f"core_rows={out['n_core_rows']} core_cols={out['n_core_cols']} "
-                f"ntiles={out['ntiles']}"
+            _save_and_report_halo("halo", out, matrix.shape, output_path, t0, verbose)
+            return
+        elif technique == "halo-part":
+            out = halo_partition(
+                str(matrix_path),
+                b=args.b,
+                K=args.k,
+                W=lookahead_halo,
+                lambda_guard=args.lambda_guard,
+                hub_frac=hub_frac_halo,
+                part_levels=args.part_levels,
+                fm_passes=args.fm_passes,
+                part_eps=args.part_eps,
+                max_bal_penalty=args.max_bal_penalty,
+                strict_nnz_balance=args.strict_nnz_balance,
+                sketch_type=args.sketch_type,
+                symmetric=args.symmetric,
+                seed=args.seed,
             )
-            if verbose:
-                print(f"Permutation saved to {output_path}")
+            _save_and_report_halo(
+                "halo-part", out, matrix.shape, output_path, t0, verbose
+            )
             return
         else:
             raise ValueError(f"Unknown technique: {technique!r}")
+
         perm = np.asarray(perm)
         reorder_ms = (time.perf_counter() - t0) * 1000
         print(f"<Timer>[reordering] {reorder_ms:.6f} ms")

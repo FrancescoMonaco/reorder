@@ -28,7 +28,7 @@ OUTDIR.mkdir(parents=True, exist_ok=True)
 
 DENSITY_COL = "block_density_16"
 ALGOS = ["CLUB_reorder", "SB_amd", "SB_gray", "SB_metis", "SB_patoh",
-         "SB_rabbit", "SB_rcm", "SB_slashburn"]
+         "KAHYPAR_reorder", "SB_rabbit", "SB_rcm", "SB_slashburn"]
 
 ENV = {
     "1138_bus.mtx": "HB power network", "494_bus.mtx": "HB power network",
@@ -59,7 +59,7 @@ ENV = {
 }
 
 SHORT = {"CLUB_reorder": "CLUB", "SB_amd": "AMD", "SB_gray": "Gray",
-         "SB_metis": "METIS", "SB_patoh": "PaToH", "SB_rabbit": "Rabbit",
+         "SB_metis": "METIS", "SB_patoh": "PaToH", "KAHYPAR_reorder": "KaHyPar", "SB_rabbit": "Rabbit",
          "SB_rcm": "RCM", "SB_slashburn": "SlashBurn"}
 TOL = 1e-12
 

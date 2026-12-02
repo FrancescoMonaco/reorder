@@ -1,0 +1,119 @@
+# =============================================================================
+# Halo parameter sensibility sweep — Reordering (HALO) + Partitioning (HALO-Part)
+#
+# Evaluates how the HALO reordering quality (tile density ntiles) and the
+# HALO-Part partitioning quality (k-way cut / nnz balance) respond to the
+# key knobs exposed through the Python CLI:
+#
+#   b          tile dimension          [4, 8]          --Params.b
+#   k          sketch bins (K)         [8, 16]         --Params.K
+#   lookahead  SPA lookahead window W [8, 16, 32]      --Params.W  (CLI: --lookahead)
+#   lambda     guard slack             [0.0, 0.5, 1.0] --Params.lambda (CLI: --lambda-guard)
+#   hub_frac   hub threshold quantile  [0.005, 0.05]   --Params.hub_frac (CLI: --hub-frac)
+#   part_levels dyadic bisection depth [4, 6, 8]       --Params.part_levels (HALO-Part only)
+#   fm_passes  FM refinement passes    [3, 5, 7]       --Params.fm_passes (HALO-Part only)
+#
+# SbatchMan only cartesian-products variables that a job actually references
+# (see extract_used_vars in sbatchman/core/launcher.py), so:
+#   * HALO jobs vary:      b × k × lookahead × lambda_guard × hub_frac =  72 combos
+#   * HALO-Part jobs vary: same × part_levels × fm_passes = 648 combos
+#
+# Launch (inside reorder_env):
+#   micromamba run -n reorder_env python scripts/launch.py --standard \
+#       -f include/external/Reordering-for-blocks/yamls/halo_param_sweep.yaml --dry-run
+#   micromamba run -n reorder_env python scripts/launch.py --standard \
+#       -f include/external/Reordering-for-blocks/yamls/halo_param_sweep.yaml
+#
+# Suites:
+#   --standard  52 matrices  (fast, good for initial sweep)
+#   --extended  389 matrices
+#   --ai        1045 matrices (non-square, two-line perms evaluated ASYMMETRIC)
+# =============================================================================
+
+variables:
+  suite:
+    - standard
+
+  mtx:
+    map:
+      standard: /data/matrices/datasets/matrices_list_filtered.txt
+      extended: /data/matrices/datasets/matrices_extended.txt
+      ai: /data/matrices/datasets/ai_matrices.txt
+
+  # ---- Core HALO parameters (used by both modes) ----
+  b:
+    - 4
+    - 8
+  k:
+    - 8
+    - 16
+  lookahead:
+    - 8
+    - 16
+    - 32
+  lambda_guard:
+    - 0.0
+    - 0.5
+    - 1.0
+  hub_frac:
+    - 0.005
+    - 0.05
+
+  # ---- HALO-Part only parameters (ignored by HALO jobs) ----
+  part_levels:
+    - 4
+    - 6
+    - 8
+  fm_passes:
+    - 3
+    - 5
+    - 7
+
+preprocess: |
+  micromamba activate reorder_env
+  mtx_name=$(basename {mtx[suite]} .mtx)
+
+jobs:
+  - config: "perm"
+    config_jobs:
+
+      # ================================================================
+      # HALO — reordering mode (partition_mode=false)
+      # Two-sided adaptive hub peel + OPMH sketch + parallel radix +
+      # guarded SPA pack, columns first then rows.
+      # Writes a TWO-line (row, col) perm file -> evaluate with --perm-type ASYMMETRIC.
+      # Referenced vars: b, k, lookahead, lambda_guard, hub_frac
+      # ================================================================
+      - tag: "HALO_b{b}_k{k}_w{lookahead}_l{lambda_guard}_h{hub_frac}"
+        command: >
+          python3 include/external/Reordering-for-blocks/MtxPerm/CLUB/reorder.py
+          {mtx[suite]}
+          /data/matrices/perms/HALO_sweep/$mtx_name.perm
+          --technique halo
+          --b {b}
+          --k {k}
+          --lookahead {lookahead}
+          --lambda-guard {lambda_guard}
+          --hub-frac {hub_frac}
+
+      # ================================================================
+      # HALO-Part — partitioning mode (partition_mode=true)
+      # Sketch128 Max-Affinity Community Search + full-boundary live-gain FM
+      # bisection + monotonic nnz workload equilibration across dyadic slices.
+      # Writes a TWO-line (row, col) perm file -> evaluate with --perm-type ASYMMETRIC.
+      # Referenced vars: b, k, lookahead, lambda_guard, hub_frac,
+      #                  part_levels, fm_passes
+      # ================================================================
+      - tag: "HALO_PART_b{b}_k{k}_w{lookahead}_l{lambda_guard}_h{hub_frac}_pl{part_levels}_fp{fm_passes}"
+        command: >
+          python3 include/external/Reordering-for-blocks/MtxPerm/CLUB/reorder.py
+          {mtx[suite]}
+          /data/matrices/perms/HALO_PART_sweep/$mtx_name.perm
+          --technique halo-part
+          --b {b}
+          --k {k}
+          --lookahead {lookahead}
+          --lambda-guard {lambda_guard}
+          --hub-frac {hub_frac}
+          --part-levels {part_levels}
+          --fm-passes {fm_passes}

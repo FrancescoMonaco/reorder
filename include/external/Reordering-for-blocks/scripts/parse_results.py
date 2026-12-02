@@ -38,7 +38,7 @@ PERM_TAGS = {
     'SB_amd', 'SB_degree', 'SB_gray', 'SB_rcm', 'SB_metis',
     'SB_rabbit', 'SB_patoh', 'SB_slashburn',
     'GROOT_reorder', 'SPARTA_reorder', 'TCA_reorder', 'random1D', 'random2D',
-    'CLUB_reorder', 'CLUB_jaccard', 'CLUB_fingerprint'
+    'CLUB_reorder', 'HALO_reorder', 'KAHYPAR_reorder'
 }
 
 # Random-pipeline perm tags: "<algo>_RANDOM" (from perms_random.yaml)
@@ -48,7 +48,11 @@ RANDOM_PERM_TAGS = {f'{t}_RANDOM' for t in PERM_TAGS if t not in ('random1D', 'r
 # v6: ASYMMETRIC tags are no longer mislabelled as SYMMETRIC (see
 #     _get_perm_type) and CLUB_jaccard was added to PERM_TAGS.
 # v7: CLUB_fingerprint added to PERM_TAGS.
-CACHE_VERSION = 7
+# v8: CLUB_jaccard and CLUB_fingerprint removed (CLUB reorder.py now exposes
+#     only classic/multilevel/hybrid; CLUB_reorder uses the hybrid pipeline).
+# v9: KAHYPAR_reorder added (Mt-KaHyPar partitioning-based reordering).
+# v10: HALO_reorder added (two-sided HALO: OPMH + radix + guarded SPA pack).
+CACHE_VERSION = 10
 
 
 def dedup_latest(df, key_cols):

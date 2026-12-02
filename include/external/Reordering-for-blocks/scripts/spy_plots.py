@@ -290,6 +290,7 @@ def main():
             'SB_degree',     # Degree-based ordering
             'SB_rabbit',     # Rabbit ordering
             'SB_patoh',      # PaToH hypergraph partitioning
+            'KAHYPAR_reorder', # Mt-KaHyPar graph partitioning
             'GROOT_reorder', # GROOT GPU reordering
             'TCA_reorder',   # DTC-LSH reordering
             'random1D',      # Random permutation (baseline)

@@ -82,7 +82,7 @@ jobs:
           temp_mtx=$(mktemp /tmp/pre_perm_XXXXXX.mtx) &&
           timeout 30m python3 include/external/Reordering-for-blocks/MtxPerm/pre_permute.py {mtx[suite]} $temp_mtx
           --perm /data/matrices/perms/random1D/$mtx_name.perm --perm-type ROW &&
-          timeout 30m python3 include/external/Reordering-for-blocks/MtxPerm/CLUB/reorder.py $temp_mtx $perm_path --technique halo --b 8 --k 16 --lookahead 16 --lambda-guard 0.5 --hub-frac 0.005;
+          timeout 30m python3 include/external/Reordering-for-blocks/MtxPerm/CLUB/reorder.py $temp_mtx $perm_path --technique halo --b 8 --k 8 --sketch-type BottomKFractional --pack-mode BottomKBestFit --m-open 16 --open-theta 0.15 --hub-frac 0.005;
           rc=$?; rm -f $temp_mtx; (exit $rc)
 
       # - tag: "SPARTA_reorder_RANDOM"  # disabled - binary missing (see reorder.py default MtxPerm/SPARTA/repo/...)

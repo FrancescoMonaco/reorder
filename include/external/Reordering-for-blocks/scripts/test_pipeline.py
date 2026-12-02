@@ -34,9 +34,11 @@ PERM_ALGORITHMS = [
     "SB_patoh",
     "SB_slashburn",
     "CLUB_reorder",
+    "HALO_reorder",
     "SPARTA_reorder",
     "ACCORDER_reorder",
     "TCA_reorder",
+    "KAHYPAR_reorder",
 ]
 
 KERNELS = {
@@ -115,6 +117,9 @@ module load GCC/13.3.0"""
 ACCORDER_PREPROCESS = f"""\
 source {PROJECT_ROOT}/MtxPerm/ACCORDER/accorder_preprocess.sh"""
 
+KAHYPAR_PREPROCESS = f"""\
+source {PROJECT_ROOT}/MtxPerm/KAHYPAR/kahypar_preprocess.sh"""
+
 
 def kernel_preprocess(kernel: str) -> str:
     if kernel == "DTC":
@@ -144,8 +149,10 @@ def perm_command(algo: str, mtx: str, perm_path: str) -> str:
         "SB_slashburn":    f"./MtxPerm/SPARSEBASE/build/slashburn_perm {mtx} {perm_path}",
         "SPARTA_reorder":  f"python3 MtxPerm/SPARTA/reorder.py {mtx} {perm_path} --block-size 32 --tau 0.5",
         "CLUB_reorder":    f"python3 MtxPerm/CLUB/reorder.py {mtx} {perm_path}",
+        "HALO_reorder":    f"python3 MtxPerm/CLUB/reorder.py {mtx} {perm_path} --technique halo --b 8 --k 16 --lookahead 16 --lambda-guard 0.5 --hub-frac 0.005",
         "ACCORDER_reorder": f"./MtxPerm/ACCORDER/build/accorder_perm {mtx} {perm_path}",
         "TCA_reorder":     f"python3 MtxPerm/DTC-LSH/reorder.py {mtx} {perm_path}",
+        "KAHYPAR_reorder": f"./MtxPerm/KAHYPAR/build/kahypar_perm {mtx} {perm_path} --nparts 128",
     }
     return cmds[algo]
 
@@ -157,6 +164,8 @@ def perm_preprocess(algo: str) -> str:
         return TCA_PREPROCESS
     if algo == "ACCORDER_reorder":
         return ACCORDER_PREPROCESS
+    if algo == "KAHYPAR_reorder":
+        return KAHYPAR_PREPROCESS
     return "source ~/.venv/bin/activate"
 
 

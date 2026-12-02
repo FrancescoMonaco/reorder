@@ -40,6 +40,28 @@ TRIMMED = ["log_n_rows", "log_nnz", "log_density",
            "triangle_closure_rate", "assortativity"]
 TRIMMED_OUT = Path("/home/francescopio.monaco/reorder/plots/matrix_clusters_invariant")
 
+# THESIS structural-characterization set (one feature per reordering idea):
+#   * spectral_lambda2/3 : top-2 non-trivial eigenvalues of the normalized
+#     adjacency on the largest CC -> community/block vs expander structure
+#     (partition/RCM affinity). mu2 -> 1 means strong blocks.
+#   * approx_betweenness_mean : global hub/bottleneck load (SlashBurn/Rabbit).
+#   * powerlaw_alpha : degree-distribution tail (scale-free hubs).
+#   * pseudo_diameter_norm : global reach / band vs block.
+#   * triangle_closure_rate : local mesh-ness (local clustering coefficient).
+#   * bandwidth_avg_norm : as-loaded band structure (RCM affinity) -- NOTE this
+#     is permutation-DEPENDENT, kept deliberately as the thesis lists "initial
+#     bandwidth"; use as a secondary/regression signal, not a pure invariant.
+# Betweenness and spectral degrade to NaN on huge matrices and are median-
+# imputed in preprocess(), which keeps them comparable across the sweep.
+THESIS = ["spectral_lambda2", "spectral_lambda3",
+          "approx_betweenness_mean",
+          "powerlaw_alpha",
+          "pseudo_diameter_norm",
+          "triangle_closure_rate",
+          "bandwidth_avg_norm"]
+THESIS_OUT = Path("/home/francescopio.monaco/reorder/plots/matrix_clusters_thesis")
+
+
 # Vision-model pruners used in SPRINkLE config names (longest first so "erk"
 # is not shadowed by "er"). Used to peel "<arch>-<pruner>-<sparsity>-...".
 _VISION_PRUNERS = ("erk", "er", "grasp", "prospr", "snip", "synflow", "uniform")
@@ -137,7 +159,7 @@ def preprocess(df: pd.DataFrame, feats: list[str] | None = None):
 def main():
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("--feature-set", choices=["full", "trimmed"], default="trimmed")
+    ap.add_argument("--feature-set", choices=["full", "trimmed", "thesis"], default="trimmed")
     ap.add_argument("--kmin", type=int, default=2)
     ap.add_argument("--kmax", type=int, default=15)
     ap.add_argument("--feature-dir", default=None, help="dir of per-matrix CSV fingerprints (default: FEAT_DIR)")
@@ -147,10 +169,12 @@ def main():
     ap.add_argument("--title", default="matrix fingerprints", help="dataset name for plot titles")
     ap.add_argument("--group-label", default="SuiteSparse group", help="x/legend label for the group axis")
     a = ap.parse_args()
-    outdir = Path(a.outdir) if a.outdir else (TRIMMED_OUT if a.feature_set == "trimmed" else OUTDIR)
+    _out_default = {"trimmed": TRIMMED_OUT, "thesis": THESIS_OUT}
+    outdir = Path(a.outdir) if a.outdir else _out_default.get(a.feature_set, OUTDIR)
     outdir.mkdir(parents=True, exist_ok=True)
     df = load(a.feature_dir, a.mtx_list, a.merged)
-    feats, Xs = preprocess(df, TRIMMED if a.feature_set == "trimmed" else None)
+    _feat_default = {"trimmed": TRIMMED, "thesis": THESIS}
+    feats, Xs = preprocess(df, _feat_default.get(a.feature_set))
     print(f"features ({a.feature_set}): {len(feats)}: {feats}")
     # --- KMeans sweep kmin..kmax + Agglomerative baseline ---
     ks, sils, aris, nmis, inertias = [], [], [], [], []

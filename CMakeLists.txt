@@ -44,6 +44,21 @@ endif()
 # Lets the driver locate datasets/ regardless of launch directory.
 target_compile_definitions(reorder PRIVATE "REORDER_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 
+add_executable(halo_smoke test/halo_smoke.cpp)
+if (OpenMP_FOUND)
+  target_link_libraries(halo_smoke PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+add_executable(sweep4way test/sweep4way.cpp)
+if (OpenMP_FOUND)
+  target_link_libraries(sweep4way PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+add_executable(halo_bench test/halo_bench.cpp)
+if (OpenMP_FOUND)
+  target_link_libraries(halo_bench PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 
 ###############################################################################
 # Python Bindings

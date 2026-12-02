@@ -110,7 +110,12 @@ foreach(SOURCE_FILE ${REORDERING_SOURCES})
     if(NOT SKIP_TOOL)
         # Create executable
         add_executable(${TOOL_NAME} ${SOURCE_FILE})
-        target_link_libraries(${TOOL_NAME} PRIVATE ccutils::ccutils sparsebase::sparsebase)
+        if(TOOL_NAME STREQUAL "patoh_perm")
+            target_include_directories(${TOOL_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/patoh_install/include")
+            target_link_libraries(${TOOL_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/patoh_install/lib/libpatoh.a" m)
+        else()
+            target_link_libraries(${TOOL_NAME} PRIVATE ccutils::ccutils sparsebase::sparsebase)
+        endif()
         
         # Add to list for installation
         list(APPEND TOOL_TARGETS ${TOOL_NAME})

@@ -1,0 +1,37 @@
+# Extreme-k & Strong-Scaling Benchmark Suite (SbatchMan)
+# Evaluates HALO-Block, HALO-Part, Mt-KaHyPar (Column-Net Hypergraph LARGE_K/KM1
+# + Graph LARGE_K/CUT), and PaToH (SPEED + QUALITY direct C API) on large
+# SuiteSparse matrices (14M to 99M nonzeros, up to 9.85M rows).
+#
+# Launch via SbatchMan:
+#   sbatchman launch -f include/external/Reordering-for-blocks/yamls/extreme_k_scaling.yaml
+
+variables:
+  matrix:
+    - nd12k
+    - coPapersCiteseer
+    - Long_Coup_dt0
+    - nlpkkt120
+    - ljournal-2008
+    - wb-edu
+    - kron_g500-logn20
+
+preprocess: |
+    micromamba activate reorder_env
+    mkdir -p results/extreme_k_per_matrix results/scrambled_cache
+
+jobs:
+  - config: "perm"
+    config_jobs:
+      - tag: "extreme_k_{matrix}"
+        command: >
+          python3 scripts/run_extreme_k.py
+          --matrices {matrix}
+          --experiment both
+          --k-list 4,16,64,256,1024,4096,16384,65536,extreme
+          --threads-list 1,2,4,8,16,32,64
+          --strong-k-list 64,1024
+          --reps 3
+          --timeout 600
+          --resume
+          --out-csv results/extreme_k_per_matrix/{matrix}.csv

@@ -9,20 +9,20 @@ variables:
       extended: /data/matrices/datasets/matrices_extended.txt
       standard: /data/matrices/datasets/matrices_list_filtered.txt
   perm: 
-    - SB_gray
-    - random1D
-    - SB_amd
-    - SB_degree
-    - SB_metis
-    - SB_rcm
-    - SB_rabbit
-    - SB_patoh
-    - SB_slashburn
+    # - SB_gray
+    # - random1D
+    # - SB_amd
+    # - SB_degree
+    # - SB_metis
+    # - SB_rcm
+    # - SB_rabbit
+    # - SB_patoh
+    # - SB_slashburn
     - KAHYPAR_reorder
     - GROOT_reorder
     - CLUB_reorder
     - HALO_reorder
-    - TCA_reorder
+    # - TCA_reorder
     # - ACCORDER_reorder  # disabled
 
 preprocess: |

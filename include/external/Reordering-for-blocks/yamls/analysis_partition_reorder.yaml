@@ -1,0 +1,32 @@
+variables:
+  suite:
+    - ai
+    - extended
+    - standard
+  mtx:
+    map:
+      ai: /data/matrices/datasets/ai_matrices.txt
+      extended: /data/matrices/datasets/matrices_extended.txt
+      standard: /data/matrices/datasets/matrices_list_filtered.txt
+  perm:
+    - KAHYPAR_reorder
+    - GROOT_reorder
+    - CLUB_reorder
+    - HALO_reorder
+    - HALO_PART_reorder
+    - SB_patoh
+  k:
+    - 4
+    - 8
+    - 16
+    - 32
+
+preprocess: |
+  source ~/.venv/bin/activate
+  mtx_name=$(basename {mtx[suite]} .mtx)
+
+jobs:
+  - config: "perm"
+    config_jobs:
+      - tag: "ANALYSIS_PARTITION"
+        command: "python3 include/external/Reordering-for-blocks/MtxPerm/ANALYSIS/analyze_partition.py {mtx[suite]} --perm /data/matrices/perms/{perm}/$mtx_name.perm --perm-type SYMMETRIC --k {k}"
