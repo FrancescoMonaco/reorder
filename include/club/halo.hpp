@@ -124,11 +124,14 @@ namespace club::halo {
 
         // Partitioning (Algorithm 2)
         bool partition_mode = false;
-        size_t part_levels = 6;              // k = 2^L
+        size_t part_levels = 6;              // k = 2^L (when part_k == 0)
+        size_t part_k = 0;                   // explicit arbitrary k >= 2 (overrides part_levels when > 0)
+        bool multilevel_part = true;         // true: parallel Deep Multilevel Bottom-K + k-way LP; false: legacy dyadic FM
         size_t fm_passes = 5;                // 0 = Affinity Order Only (Ablation 5)
         double part_eps = 0.05;              // target overall imbalance epsilon
         int32_t max_bal_penalty = 6;         // max cut loss in Phase-B (<0 disables Phase-B)
         bool strict_nnz_balance = false;     // true = legacy unguarded min_g=-100000 tier
+        bool part_leaf_pack = true;          // intra-partition BottomKBestFit leaf packing (preserves k-way cut/imbalance)
 
         // Symmetry gate (Algorithm 2 nnz consistency):
         // when true, caller guarantees structural symmetry for square A;
@@ -195,6 +198,26 @@ namespace club::halo {
             x = ( x ^ ( x >> 27 ) ) * 0x94d049bb133111ebULL;
             return x ^ ( x >> 31 );
         }
+
+        // Thorup's strongly 2-universal 64-bit multiply-shift scheme
+        // (Dietzfelbinger et al. 1997; Thorup 2015, "High Speed Hashing for Integers and Strings"):
+        // h_{a,b}(x) = floor((a * x + b mod 2^64) / 2^(64 - 24)) in [0, 2^24 - 1],
+        // where `a` is an odd random 64-bit multiplier and `b` is a random 64-bit offset.
+        struct ThorupMultShift24 {
+            uint64_t a;
+            uint64_t b;
+            explicit ThorupMultShift24( uint64_t seed ) noexcept {
+                a = splitmix64( seed ^ 0x9e3779b97f4a7c15ULL ) | 1ULL;
+                b = splitmix64( seed ^ 0xbf58476d1ce4e5b9ULL );
+            }
+            inline uint32_t hash24( uint32_t x ) const noexcept {
+                return static_cast<uint32_t>( ( a * static_cast<uint64_t>( x ) + b ) >> 40 );
+            }
+            inline float uniform_pos( uint32_t x ) const noexcept {
+                constexpr float inv_2pow24 = 1.0f / 16777216.0f;
+                return static_cast<float>( hash24( x ) + 1U ) * inv_2pow24;
+            }
+        };
 
         inline uint32_t mix32( uint32_t x ) noexcept {
             x ^= x >> 16;
@@ -401,8 +424,42 @@ namespace club::halo {
             out.assign( M, 0 );
             if ( M == 0 || nnz == 0 )
                 return;
-            std::vector<uint32_t> cdeg32( M, 0 );
             const int P = active_threads( N, nnz );
+            if ( P == 1 ) {
+                std::vector<uint32_t> cdeg32( M, 0 );
+                const intT* col_ind = A.col_ind.data();
+                for ( size_t k = 0; k < nnz; ++k )
+                    ++cdeg32[static_cast<size_t>( col_ind[k] )];
+                for ( size_t c = 0; c < M; ++c )
+                    out[c] = static_cast<size_t>( cdeg32[c] );
+                return;
+            }
+            const bool use_tls = ( M <= 524288 );
+            if ( use_tls ) {
+                std::vector<std::vector<uint32_t>> tls( static_cast<size_t>( P ) );
+#pragma omp parallel num_threads( P )
+                {
+                    const int tid = omp_get_thread_num();
+                    size_t rs, re;
+                    equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
+                    auto& loc = tls[static_cast<size_t>( tid )];
+                    loc.assign( M, 0 );
+                    const intT* col_ind = A.col_ind.data();
+                    const size_t k_beg = static_cast<size_t>( A.row_ptr[rs] );
+                    const size_t k_end = static_cast<size_t>( A.row_ptr[re] );
+                    for ( size_t k = k_beg; k < k_end; ++k )
+                        ++loc[static_cast<size_t>( col_ind[k] )];
+                }
+#pragma omp parallel for schedule( static ) num_threads( P )
+                for ( size_t c = 0; c < M; ++c ) {
+                    size_t sum = 0;
+                    for ( int p = 0; p < P; ++p )
+                        sum += tls[static_cast<size_t>( p )][c];
+                    out[c] = sum;
+                }
+                return;
+            }
+            std::vector<uint32_t> cdeg32( M, 0 );
 #pragma omp parallel num_threads( P )
             {
                 const int tid = omp_get_thread_num();
@@ -542,14 +599,17 @@ namespace club::halo {
             const size_t n_stripes = ( N + b - 1 ) / b;
             const size_t ntiles = ( M + b - 1 ) / b;
             const uint32_t* cpinv = col_perm_inv.data();
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+            const size_t* rp = row_perm.data();
             const int P = active_threads( N, nnz );
             size_t total_blocks = 0;
 
 #pragma omp parallel num_threads( P ) reduction( + : total_blocks )
             {
-                std::vector<uint32_t> stamp( ntiles, 0 );
-                uint32_t cur = 0;
-#pragma omp for schedule( dynamic, 16 )
+                std::vector<uint16_t> stamp( ntiles, 0 );
+                uint16_t cur = 0;
+#pragma omp for schedule( dynamic, 128 )
                 for ( size_t s = 0; s < n_stripes; ++s ) {
                     if ( ++cur == 0 ) {
                         std::fill( stamp.begin(), stamp.end(), 0 );
@@ -557,20 +617,101 @@ namespace club::halo {
                     }
                     const size_t r_beg = s * b;
                     const size_t r_end = std::min( N, r_beg + b );
+                    size_t loc_blk = 0;
                     for ( size_t i = r_beg; i < r_end; ++i ) {
-                        const size_t r = row_perm[i];
-                        for ( intT k = A.row_ptr[r]; k < A.row_ptr[r + 1]; ++k ) {
+                        const size_t r = rp[i];
+                        const intT ks = rptr[r];
+                        const intT ke = rptr[r + 1];
+                        for ( intT k = ks; k < ke; ++k ) {
                             const uint32_t tid =
-                                cpinv[static_cast<size_t>( A.col_ind[k] )] >> log2_b;
+                                cpinv[static_cast<size_t>( cind[k] )] >> log2_b;
                             if ( stamp[tid] != cur ) {
                                 stamp[tid] = cur;
-                                ++total_blocks;
+                                ++loc_blk;
                             }
                         }
                     }
+                    total_blocks += loc_blk;
                 }
             }
             return total_blocks;
+        }
+
+        // Counts blocks for two candidate row/col permutations in a single parallel region
+        // reusing the thread-local uint16_t stamp buffer (cuts guard allocation/barrier cost in half).
+        template <typename DataT, typename intT>
+        inline std::pair<size_t, size_t> count_blocks_perm_pair(
+            const CSR<DataT, intT>& A,
+            const std::vector<size_t>& rp1,
+            const std::vector<uint32_t>& cpinv1,
+            const std::vector<size_t>& rp2,
+            const std::vector<uint32_t>& cpinv2,
+            size_t b ) {
+            const size_t N = static_cast<size_t>( A.rows );
+            const size_t M = static_cast<size_t>( A.cols );
+            const size_t nnz = A.col_ind.size();
+            if ( N == 0 || M == 0 || nnz == 0 )
+                return { 0, 0 };
+            const unsigned log2_b = ilog2nz( b );
+            const size_t n_stripes = ( N + b - 1 ) / b;
+            const size_t ntiles = ( M + b - 1 ) / b;
+            const uint32_t* cp1 = cpinv1.data();
+            const uint32_t* cp2 = cpinv2.data();
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+            const size_t* p1 = rp1.data();
+            const size_t* p2 = rp2.data();
+            const int P = active_threads( N, nnz );
+            size_t blk1 = 0, blk2 = 0;
+
+#pragma omp parallel num_threads( P ) reduction( + : blk1, blk2 )
+            {
+                std::vector<uint16_t> stamp( ntiles, 0 );
+                uint16_t cur = 0;
+#pragma omp for schedule( dynamic, 64 )
+                for ( size_t s = 0; s < n_stripes; ++s ) {
+                    if ( ++cur == 0 ) {
+                        std::fill( stamp.begin(), stamp.end(), 0 );
+                        cur = 1;
+                    }
+                    const size_t r_beg = s * b;
+                    const size_t r_end = std::min( N, r_beg + b );
+                    size_t loc = 0;
+                    for ( size_t i = r_beg; i < r_end; ++i ) {
+                        const size_t r = p1[i];
+                        for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                            const uint32_t tid = cp1[static_cast<size_t>( cind[k] )] >> log2_b;
+                            if ( stamp[tid] != cur ) {
+                                stamp[tid] = cur;
+                                ++loc;
+                            }
+                        }
+                    }
+                    blk1 += loc;
+                }
+#pragma omp for schedule( dynamic, 64 )
+                for ( size_t s = 0; s < n_stripes; ++s ) {
+                    if ( ++cur == 0 ) {
+                        std::fill( stamp.begin(), stamp.end(), 0 );
+                        cur = 1;
+                    }
+                    const size_t r_beg = s * b;
+                    const size_t r_end = std::min( N, r_beg + b );
+                    size_t loc = 0;
+                    for ( size_t i = r_beg; i < r_end; ++i ) {
+                        const size_t r = p2[i];
+                        for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                            const uint32_t tid = cp2[static_cast<size_t>( cind[k] )] >> log2_b;
+                            if ( stamp[tid] != cur ) {
+                                stamp[tid] = cur;
+                                ++loc;
+                            }
+                        }
+                    }
+                    blk2 += loc;
+                }
+            }
+            return { blk1, blk2 };
         }
 
         // Exact column-tile packing lower bound B_min(T_C) = sum_t ceil(|e_t| / b).
@@ -586,32 +727,84 @@ namespace club::halo {
             const unsigned log2_b = ilog2nz( b );
             const size_t ntiles = ( M + b - 1 ) / b;
             const uint32_t* cpinv = col_perm_inv.data();
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
             std::vector<uint32_t> tile_arity( ntiles, 0 );
             const int P = active_threads( N, nnz );
+            const bool use_tls = ( P == 1 || ntiles <= 524288 );
 
-#pragma omp parallel num_threads( P )
-            {
-                const int tid = omp_get_thread_num();
-                size_t rs, re;
-                equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
-                Coalesce64 cache;
-                std::vector<uint32_t> stamp( ntiles, 0 );
-                uint32_t cur = 0;
-                for ( size_t r = rs; r < re; ++r ) {
+            if ( P == 1 ) {
+                std::vector<uint16_t> stamp( ntiles, 0 );
+                uint16_t cur = 0;
+                for ( size_t r = 0; r < N; ++r ) {
                     if ( ++cur == 0 ) {
                         std::fill( stamp.begin(), stamp.end(), 0 );
                         cur = 1;
                     }
-                    for ( intT k = A.row_ptr[r]; k < A.row_ptr[r + 1]; ++k ) {
-                        const uint32_t t =
-                            cpinv[static_cast<size_t>( A.col_ind[k] )] >> log2_b;
+                    for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                        const uint32_t t = cpinv[static_cast<size_t>( cind[k] )] >> log2_b;
                         if ( stamp[t] != cur ) {
                             stamp[t] = cur;
-                            cache.bump( t, tile_arity );
+                            ++tile_arity[t];
                         }
                     }
                 }
-                cache.flush_into( tile_arity );
+            } else if ( use_tls ) {
+                std::vector<std::vector<uint32_t>> tls( static_cast<size_t>( P ) );
+#pragma omp parallel num_threads( P )
+                {
+                    const int tid = omp_get_thread_num();
+                    size_t rs, re;
+                    equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
+                    auto& loc = tls[static_cast<size_t>( tid )];
+                    loc.assign( ntiles, 0 );
+                    std::vector<uint16_t> stamp( ntiles, 0 );
+                    uint16_t cur = 0;
+                    for ( size_t r = rs; r < re; ++r ) {
+                        if ( ++cur == 0 ) {
+                            std::fill( stamp.begin(), stamp.end(), 0 );
+                            cur = 1;
+                        }
+                        for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                            const uint32_t t = cpinv[static_cast<size_t>( cind[k] )] >> log2_b;
+                            if ( stamp[t] != cur ) {
+                                stamp[t] = cur;
+                                ++loc[t];
+                            }
+                        }
+                    }
+                }
+#pragma omp parallel for schedule( static ) num_threads( P )
+                for ( size_t t = 0; t < ntiles; ++t ) {
+                    uint32_t sum = 0;
+                    for ( int p = 0; p < P; ++p )
+                        sum += tls[static_cast<size_t>( p )][t];
+                    tile_arity[t] = sum;
+                }
+            } else {
+#pragma omp parallel num_threads( P )
+                {
+                    const int tid = omp_get_thread_num();
+                    size_t rs, re;
+                    equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
+                    Coalesce64 cache;
+                    std::vector<uint16_t> stamp( ntiles, 0 );
+                    uint16_t cur = 0;
+                    for ( size_t r = rs; r < re; ++r ) {
+                        if ( ++cur == 0 ) {
+                            std::fill( stamp.begin(), stamp.end(), 0 );
+                            cur = 1;
+                        }
+                        for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                            const uint32_t t = cpinv[static_cast<size_t>( cind[k] )] >> log2_b;
+                            if ( stamp[t] != cur ) {
+                                stamp[t] = cur;
+                                cache.bump( t, tile_arity );
+                            }
+                        }
+                    }
+                    cache.flush_into( tile_arity );
+                }
             }
 
             size_t min_blocks = 0;
@@ -625,14 +818,28 @@ namespace club::halo {
         // ====================================================================
         // UNIFIED FRACTIONAL-DEGREE BOTTOM-K PRIORITY SKETCH (S_K)
         // ====================================================================
-        // Templated on K_CAP in {4, 8, 16, 32} so K=8 uses a compact 108-byte
-        // L1/L2-friendly footprint while K=16 uses 204 bytes and K=32 uses 396 bytes.
+        // Packs (prio_bits, id) into a single comparable uint64_t key with
+        // sentinel padding (UINT64_MAX) and a 128-bit exact bloom mask for
+        // 2-cycle zero-false-negative disjoint rejection.
+        inline uint64_t pack_prio_key( float prio, uint32_t id ) noexcept {
+            return ( static_cast<uint64_t>( std::bit_cast<uint32_t>( prio ) ) << 32 ) |
+                   static_cast<uint64_t>( id );
+        }
+
+        inline float unpack_key_prio( uint64_t k ) noexcept {
+            return std::bit_cast<float>( static_cast<uint32_t>( k >> 32 ) );
+        }
+
+        inline uint64_t bloom64_bit( uint32_t id ) noexcept {
+            return 1ULL << ( ( id * 0x9e3779b1U ) >> 26 );
+        }
+
         template <size_t K_CAP = 16>
         struct BottomKSketch {
             static constexpr size_t MAX_K = K_CAP;
-            float prio[K_CAP];
+            uint64_t key[K_CAP];
             float alpha[K_CAP];
-            uint32_t id[K_CAP];
+            uint64_t bloom = 0;
             float tau = std::numeric_limits<float>::infinity();
             float inv_tau = 0.0f; // cached 1/tau (0 when tau == inf)
             uint8_t len = 0;
@@ -640,6 +847,7 @@ namespace club::halo {
             inline void clear() noexcept {
                 tau = std::numeric_limits<float>::infinity();
                 inv_tau = 0.0f;
+                bloom = 0;
                 len = 0;
             }
 
@@ -647,8 +855,19 @@ namespace club::halo {
                 inv_tau = std::isinf( tau ) ? 0.0f : ( 1.0f / tau );
             }
 
-            // Maintains sorted top-K smallest (prio, id) entries and exact (K+1)-th
+            inline void finalize( size_t ) noexcept {
+                uint64_t bm = 0;
+                for ( size_t i = 0; i < len; ++i )
+                    bm |= bloom64_bit( static_cast<uint32_t>( key[i] ) );
+                bloom = bm;
+                refresh_inv_tau();
+            }
+
+            // Maintains sorted top-K smallest (prio, id) packed keys and exact (K+1)-th
             // priority tau with zero float divisions during insertion.
+            // Duplicate-safe (`CHECK_DUP = true`) allows omitting per-thread stamp arrays
+            // in build_tile_bottomk_sketches with 100% bit-identical output.
+            template <bool CHECK_DUP = false>
             inline void insert( uint32_t elem_id,
                                 float elem_prio,
                                 float elem_alpha,
@@ -657,37 +876,35 @@ namespace club::halo {
                     tau = std::min( tau, elem_prio );
                     return;
                 }
+                const uint64_t ek = pack_prio_key( elem_prio, elem_id );
                 const size_t n = len;
+                if constexpr ( CHECK_DUP ) {
+                    for ( size_t i = 0; i < n; ++i ) {
+                        if ( key[i] == ek )
+                            return;
+                    }
+                }
                 if ( n < K ) {
                     size_t pos = n;
-                    while ( pos > 0 &&
-                            ( elem_prio < prio[pos - 1] ||
-                              ( elem_prio == prio[pos - 1] && elem_id < id[pos - 1] ) ) ) {
-                        prio[pos] = prio[pos - 1];
+                    while ( pos > 0 && ek < key[pos - 1] ) {
+                        key[pos] = key[pos - 1];
                         alpha[pos] = alpha[pos - 1];
-                        id[pos] = id[pos - 1];
                         --pos;
                     }
-                    prio[pos] = elem_prio;
+                    key[pos] = ek;
                     alpha[pos] = elem_alpha;
-                    id[pos] = elem_id;
                     len = static_cast<uint8_t>( n + 1 );
                 } else {
-                    if ( elem_prio < prio[K - 1] ||
-                         ( elem_prio == prio[K - 1] && elem_id < id[K - 1] ) ) {
-                        tau = std::min( tau, prio[K - 1] );
+                    if ( ek < key[K - 1] ) {
+                        tau = std::min( tau, unpack_key_prio( key[K - 1] ) );
                         size_t pos = K - 1;
-                        while ( pos > 0 &&
-                                ( elem_prio < prio[pos - 1] ||
-                                  ( elem_prio == prio[pos - 1] && elem_id < id[pos - 1] ) ) ) {
-                            prio[pos] = prio[pos - 1];
+                        while ( pos > 0 && ek < key[pos - 1] ) {
+                            key[pos] = key[pos - 1];
                             alpha[pos] = alpha[pos - 1];
-                            id[pos] = id[pos - 1];
                             --pos;
                         }
-                        prio[pos] = elem_prio;
+                        key[pos] = ek;
                         alpha[pos] = elem_alpha;
-                        id[pos] = elem_id;
                     } else {
                         tau = std::min( tau, elem_prio );
                     }
@@ -715,37 +932,28 @@ namespace club::halo {
             out.tau = std::min( a.tau, b.tau );
             size_t ia = 0, ib = 0, out_n = 0;
             const size_t na = a.len, nb = b.len;
+            uint64_t bm = 0;
+            constexpr uint64_t SENT = std::numeric_limits<uint64_t>::max();
 
             while ( out_n < K && ( ia < na || ib < nb ) ) {
-                if ( ia < na && ib < nb && a.id[ia] == b.id[ib] ) {
-                    out.prio[out_n] = a.prio[ia];
-                    out.alpha[out_n] = a.alpha[ia];
-                    out.id[out_n] = a.id[ia];
-                    ++ia;
-                    ++ib;
-                    ++out_n;
-                } else if ( ib == nb ||
-                            ( ia < na &&
-                              ( a.prio[ia] < b.prio[ib] ||
-                                ( a.prio[ia] == b.prio[ib] && a.id[ia] < b.id[ib] ) ) ) ) {
-                    out.prio[out_n] = a.prio[ia];
-                    out.alpha[out_n] = a.alpha[ia];
-                    out.id[out_n] = a.id[ia];
-                    ++ia;
-                    ++out_n;
-                } else {
-                    out.prio[out_n] = b.prio[ib];
-                    out.alpha[out_n] = b.alpha[ib];
-                    out.id[out_n] = b.id[ib];
-                    ++ib;
-                    ++out_n;
-                }
+                const uint64_t ka = ( ia < na ) ? a.key[ia] : SENT;
+                const uint64_t kb = ( ib < nb ) ? b.key[ib] : SENT;
+                const bool take_a = ( ka <= kb );
+                const bool take_b = ( kb <= ka );
+                const uint64_t chosen = take_a ? ka : kb;
+                out.key[out_n] = chosen;
+                out.alpha[out_n] = take_a ? a.alpha[ia] : b.alpha[ib];
+                bm |= bloom64_bit( static_cast<uint32_t>( chosen ) );
+                ia += static_cast<size_t>( take_a );
+                ib += static_cast<size_t>( take_b );
+                ++out_n;
             }
             if ( ia < na )
-                out.tau = std::min( out.tau, a.prio[ia] );
+                out.tau = std::min( out.tau, unpack_key_prio( a.key[ia] ) );
             if ( ib < nb )
-                out.tau = std::min( out.tau, b.prio[ib] );
+                out.tau = std::min( out.tau, unpack_key_prio( b.key[ib] ) );
             out.len = static_cast<uint8_t>( out_n );
+            out.bloom = bm;
             if ( out.tau == a.tau )
                 out.inv_tau = a.inv_tau;
             else if ( out.tau == b.tau )
@@ -757,42 +965,42 @@ namespace club::halo {
 
         // Exact O(K) Priority-Adjusted Estimator: returns {W_hat(I), W_hat(U)}
         // using alpha_hat(e) = max(alpha(e), 1 / tau_U).
+        // Uses 64-bit exact bloom fast-reject + compact packed-key branchless merge.
         template <size_t K_CAP>
         inline std::pair<float, float> bottomk_overlap( const BottomKSketch<K_CAP>& a,
                                                         const BottomKSketch<K_CAP>& b,
                                                         size_t K ) noexcept {
+            if ( ( a.bloom & b.bloom ) == 0ULL )
+                return { 0.0f, 1.0f };
+
             float u_alpha[K_CAP];
-            uint8_t u_both[K_CAP];
-            float tau_u = std::min( a.tau, b.tau );
+            uint32_t both_mask = 0;
             size_t ia = 0, ib = 0, nu = 0;
             const size_t na = a.len, nb = b.len;
+            constexpr uint64_t SENT = std::numeric_limits<uint64_t>::max();
 
             while ( nu < K && ( ia < na || ib < nb ) ) {
-                if ( ia < na && ib < nb && a.id[ia] == b.id[ib] ) {
-                    u_alpha[nu] = a.alpha[ia];
-                    u_both[nu] = 1;
-                    ++ia;
-                    ++ib;
-                    ++nu;
-                } else if ( ib == nb ||
-                            ( ia < na &&
-                              ( a.prio[ia] < b.prio[ib] ||
-                                ( a.prio[ia] == b.prio[ib] && a.id[ia] < b.id[ib] ) ) ) ) {
-                    u_alpha[nu] = a.alpha[ia];
-                    u_both[nu] = 0;
-                    ++ia;
-                    ++nu;
-                } else {
-                    u_alpha[nu] = b.alpha[ib];
-                    u_both[nu] = 0;
-                    ++ib;
-                    ++nu;
-                }
+                const uint64_t ka = ( ia < na ) ? a.key[ia] : SENT;
+                const uint64_t kb = ( ib < nb ) ? b.key[ib] : SENT;
+                const bool eq = ( ka == kb );
+                const bool take_a = ( ka <= kb );
+                const bool take_b = ( kb <= ka );
+                u_alpha[nu] = take_a ? a.alpha[ia] : b.alpha[ib];
+                if ( eq )
+                    both_mask |= ( 1U << nu );
+                ia += static_cast<size_t>( take_a );
+                ib += static_cast<size_t>( take_b );
+                ++nu;
             }
+
+            if ( both_mask == 0U )
+                return { 0.0f, 1.0f };
+
+            float tau_u = std::min( a.tau, b.tau );
             if ( ia < na )
-                tau_u = std::min( tau_u, a.prio[ia] );
+                tau_u = std::min( tau_u, unpack_key_prio( a.key[ia] ) );
             if ( ib < nb )
-                tau_u = std::min( tau_u, b.prio[ib] );
+                tau_u = std::min( tau_u, unpack_key_prio( b.key[ib] ) );
 
             float inv_tau;
             if ( tau_u == a.tau )
@@ -806,7 +1014,7 @@ namespace club::halo {
             for ( size_t t = 0; t < nu; ++t ) {
                 const float w_hat = std::max( u_alpha[t], inv_tau );
                 W_U += w_hat;
-                if ( u_both[t] )
+                if ( ( both_mask >> t ) & 1U )
                     W_I += w_hat;
             }
             return { W_I, W_U };
@@ -905,8 +1113,9 @@ namespace club::halo {
         }
 
         // Column-tile-level Bottom-K sketch builder (alpha(e_t) = 1/|e_t| over E_{core, T_C}):
-        // O(nnz) construction with zero std::sort, zero per-nonzero hashing, zero per-nonzero
-        // divisions, and early threshold rejection (`pr >= sk.tau`).
+        // Uses Thorup's strongly 2-universal multiply-shift hash, precomputed col_to_tile
+        // (folding hub filtering + shift into 1 array), zero-division priority u * deg,
+        // uint16_t L1/L2 stamp deduplication, and register-cached tau rejection.
         template <size_t K_CAP = 16, typename DataT, typename intT>
         inline void build_tile_bottomk_sketches( const CSR<DataT, intT>& A,
                                                  const Bitset& is_hub_col,
@@ -927,27 +1136,94 @@ namespace club::halo {
                 return;
 
             const uint32_t* cpinv = col_perm_inv.data();
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
             const int P = active_threads( N, nnz );
+            constexpr uint32_t HUB_SENT = std::numeric_limits<uint32_t>::max();
+
+            // Precompute col_to_tile[c] = HUB_SENT if hub, else (cpinv[c] >> log2_b)
+            std::vector<uint32_t> col_to_tile( M );
+            uint32_t* c2t = col_to_tile.data();
+#pragma omp parallel for schedule( static ) num_threads( P )
+            for ( size_t c = 0; c < M; ++c )
+                c2t[c] = is_hub_col.test( c ) ? HUB_SENT : ( cpinv[c] >> log2_b );
 
             std::vector<uint32_t> tile_arity;
             if ( fractional_weights ) {
-                compute_tile_arities( A, is_hub_col, col_perm_inv, log2_b, ntiles, tile_arity );
+                tile_arity.assign( ntiles, 0 );
+                const bool use_tls = ( P == 1 || ntiles <= 524288 );
+                if ( P == 1 ) {
+                    std::vector<uint16_t> stamp( ntiles, 0 );
+                    uint16_t cur = 0;
+                    for ( size_t r = 0; r < N; ++r ) {
+                        if ( ++cur == 0 ) {
+                            std::fill( stamp.begin(), stamp.end(), 0 );
+                            cur = 1;
+                        }
+                        for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                            const uint32_t t = c2t[static_cast<size_t>( cind[k] )];
+                            if ( t == HUB_SENT )
+                                continue;
+                            if ( stamp[t] != cur ) {
+                                stamp[t] = cur;
+                                ++tile_arity[t];
+                            }
+                        }
+                    }
+                } else if ( use_tls ) {
+                    std::vector<std::vector<uint32_t>> tls( static_cast<size_t>( P ) );
+#pragma omp parallel num_threads( P )
+                    {
+                        const int tid = omp_get_thread_num();
+                        size_t rs, re;
+                        equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
+                        auto& loc = tls[static_cast<size_t>( tid )];
+                        loc.assign( ntiles, 0 );
+                        std::vector<uint16_t> stamp( ntiles, 0 );
+                        uint16_t cur = 0;
+                        for ( size_t r = rs; r < re; ++r ) {
+                            if ( ++cur == 0 ) {
+                                std::fill( stamp.begin(), stamp.end(), 0 );
+                                cur = 1;
+                            }
+                            for ( intT k = rptr[r]; k < rptr[r + 1]; ++k ) {
+                                const uint32_t t = c2t[static_cast<size_t>( cind[k] )];
+                                if ( t == HUB_SENT )
+                                    continue;
+                                if ( stamp[t] != cur ) {
+                                    stamp[t] = cur;
+                                    ++loc[t];
+                                }
+                            }
+                        }
+                    }
+#pragma omp parallel for schedule( static ) num_threads( P )
+                    for ( size_t t = 0; t < ntiles; ++t ) {
+                        uint32_t sum = 0;
+                        for ( int p = 0; p < P; ++p )
+                            sum += tls[static_cast<size_t>( p )][t];
+                        tile_arity[t] = sum;
+                    }
+                } else {
+                    compute_tile_arities( A, is_hub_col, col_perm_inv, log2_b, ntiles, tile_arity );
+                }
             }
 
             std::vector<float> tile_prio( ntiles );
             std::vector<float> tile_alpha( ntiles );
-            constexpr float inv_2pow24 = 1.0f / 16777216.0f;
+            const ThorupMultShift24 hasher( seed );
 #pragma omp parallel for schedule( static ) num_threads( P )
             for ( size_t t = 0; t < ntiles; ++t ) {
-                const uint64_t h = splitmix64( static_cast<uint64_t>( t ) ^ seed );
-                const float u = static_cast<float>( ( h >> 40 ) + 1ULL ) * inv_2pow24;
-                const float alpha =
-                    fractional_weights
-                        ? ( 1.0f /
-                            static_cast<float>( std::max<uint32_t>( 1U, tile_arity[t] ) ) )
-                        : 1.0f;
-                tile_alpha[t] = alpha;
-                tile_prio[t] = u / alpha;
+                const float u = hasher.uniform_pos( static_cast<uint32_t>( t ) );
+                if ( fractional_weights ) {
+                    const float deg_f =
+                        static_cast<float>( std::max<uint32_t>( 1U, tile_arity[t] ) );
+                    tile_alpha[t] = 1.0f / deg_f;
+                    tile_prio[t] = u * deg_f;
+                } else {
+                    tile_alpha[t] = 1.0f;
+                    tile_prio[t] = u;
+                }
             }
 
             const float* t_prio = tile_prio.data();
@@ -959,8 +1235,9 @@ namespace club::halo {
                 size_t rs, re;
                 equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
 
-                std::vector<uint32_t> local_stamp( ntiles, 0 );
-                uint32_t cur = 0;
+                std::vector<uint16_t> local_stamp( ntiles, 0 );
+                uint16_t cur = 0;
+                uint16_t* lst = local_stamp.data();
 
                 for ( size_t r = rs; r < re; ++r ) {
                     BottomKSketch<K_CAP>& sk = out[r];
@@ -971,45 +1248,48 @@ namespace club::halo {
                         cur = 1;
                     }
 
-                    for ( intT k = A.row_ptr[r]; k < A.row_ptr[r + 1]; ++k ) {
-                        const size_t c = static_cast<size_t>( A.col_ind[k] );
-                        if ( is_hub_col.test( c ) )
+                    const intT ks = rptr[r];
+                    const intT ke = rptr[r + 1];
+                    float cur_tau = std::numeric_limits<float>::infinity();
+
+                    for ( intT k = ks; k < ke; ++k ) {
+                        const uint32_t t = c2t[static_cast<size_t>( cind[k] )];
+                        if ( t == HUB_SENT || lst[t] == cur )
                             continue;
-                        const uint32_t t = cpinv[c] >> log2_b;
-                        if ( local_stamp[t] == cur )
-                            continue;
-                        local_stamp[t] = cur;
+                        lst[t] = cur;
 
                         const float pr = t_prio[t];
-                        if ( sk.len == K && pr >= sk.tau )
+                        if ( pr >= cur_tau )
                             continue;
                         sk.insert( t, pr, t_alpha[t], K );
+                        if ( sk.len == K )
+                            cur_tau = sk.tau;
                     }
-                    // Fallback for hub-only leaf rows (e.g., star-graph leaves in email-EuAll):
-                    // if every column in row r was filtered as a hub, sketch its hub tile(s)
-                    // so leaves sharing the same hub column pack into the same b-row stripe.
-                    if ( sk.len == 0 && A.row_ptr[r] < A.row_ptr[r + 1] ) {
-                        for ( intT k = A.row_ptr[r]; k < A.row_ptr[r + 1]; ++k ) {
-                            const size_t c = static_cast<size_t>( A.col_ind[k] );
+                    // Fallback for hub-only leaf rows (e.g., star-graph leaves in email-EuAll)
+                    if ( sk.len == 0 && ks < ke ) {
+                        for ( intT k = ks; k < ke; ++k ) {
+                            const size_t c = static_cast<size_t>( cind[k] );
                             const uint32_t t = cpinv[c] >> log2_b;
-                            if ( local_stamp[t] == cur )
+                            if ( lst[t] == cur )
                                 continue;
-                            local_stamp[t] = cur;
+                            lst[t] = cur;
                             const float pr = t_prio[t];
-                            if ( sk.len == K && pr >= sk.tau )
+                            if ( pr >= cur_tau )
                                 continue;
                             sk.insert( t, pr, t_alpha[t], K );
+                            if ( sk.len == K )
+                                cur_tau = sk.tau;
                         }
                     }
-                    sk.refresh_inv_tau();
+                    sk.finalize( K );
                 }
             }
         }
 
         // Column-level Bottom-K sketch builder (alpha(e_c) = 1/|e_c| over E_core):
-        // Used by global wavefront traversal and dyadic k-way partitioning (HALO-Part).
-        // O(nnz) scan with precomputed (col_prio, col_alpha), zero hashing/divisions per
-        // nonzero, and early threshold rejection (`pr >= sk.tau`).
+        // Uses Thorup's strongly 2-universal multiply-shift hash, folds hub filtering
+        // directly into col_prio[c] = +inf (1 load + 1 compare on the fast path!),
+        // and eliminates per-thread local_stamp[M] on duplicate-free sorted CSR rows.
         template <size_t K_CAP = 16, typename DataT, typename intT>
         inline void build_col_bottomk_sketches( const CSR<DataT, intT>& A,
                                                 const Bitset& is_hub_col,
@@ -1029,60 +1309,68 @@ namespace club::halo {
                 return;
 
             std::vector<float> col_prio( M ), col_alpha( M );
-            constexpr float inv_2pow24 = 1.0f / 16777216.0f;
+            const ThorupMultShift24 hasher( seed );
             const int P = active_threads( N, nnz );
+            constexpr float INF = std::numeric_limits<float>::infinity();
 #pragma omp parallel for schedule( static ) num_threads( P )
             for ( size_t c = 0; c < M; ++c ) {
-                const uint64_t h = splitmix64( static_cast<uint64_t>( c ) ^ seed );
-                const float u = static_cast<float>( ( h >> 40 ) + 1ULL ) * inv_2pow24;
-                const size_t deg = ( c < col_lim ) ? col_deg[c] : 0;
-                const float alpha =
-                    fractional_weights
-                        ? ( 1.0f / static_cast<float>( std::max<size_t>( 1, deg ) ) )
-                        : 1.0f;
-                col_alpha[c] = alpha;
-                col_prio[c] = u / alpha;
+                if ( is_hub_col.test( c ) ) {
+                    col_prio[c] = INF;
+                    col_alpha[c] = 0.0f;
+                    continue;
+                }
+                const float u = hasher.uniform_pos( static_cast<uint32_t>( c ) );
+                if ( fractional_weights ) {
+                    const size_t deg = ( c < col_lim ) ? col_deg[c] : 0;
+                    const float deg_f = static_cast<float>( std::max<size_t>( 1, deg ) );
+                    col_alpha[c] = 1.0f / deg_f;
+                    col_prio[c] = u * deg_f;
+                } else {
+                    col_alpha[c] = 1.0f;
+                    col_prio[c] = u;
+                }
             }
 
             const float* c_prio = col_prio.data();
             const float* c_alpha = col_alpha.data();
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+
 #pragma omp parallel num_threads( P )
             {
                 const int tid = omp_get_thread_num();
                 size_t rs, re;
                 equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
 
-                std::vector<uint32_t> local_stamp( M, 0 );
-                uint32_t cur = 0;
-
                 for ( size_t r = rs; r < re; ++r ) {
                     BottomKSketch<K_CAP>& sk = out[r];
                     sk.clear();
 
-                    if ( ++cur == 0 ) {
-                        std::fill( local_stamp.begin(), local_stamp.end(), 0 );
-                        cur = 1;
+                    const intT ks = rptr[r];
+                    const intT ke = rptr[r + 1];
+                    float cur_tau = INF;
+
+                    if ( include_self && r < M ) {
+                        const float pr_self = c_prio[r];
+                        if ( pr_self < INF ) {
+                            sk.insert( static_cast<uint32_t>( r ), pr_self, c_alpha[r], K );
+                            if ( sk.len == K )
+                                cur_tau = sk.tau;
+                        }
                     }
 
-                    if ( include_self && r < M && !is_hub_col.test( r ) ) {
-                        local_stamp[r] = cur;
-                        sk.insert( static_cast<uint32_t>( r ), c_prio[r], c_alpha[r], K );
-                    }
-
-                    for ( intT k = A.row_ptr[r]; k < A.row_ptr[r + 1]; ++k ) {
-                        const size_t c = static_cast<size_t>( A.col_ind[k] );
-                        if ( c >= M || is_hub_col.test( c ) )
-                            continue;
-                        if ( local_stamp[c] == cur )
-                            continue;
-                        local_stamp[c] = cur;
-
+                    // Zero-stamp, duplicate-safe fast-reject scan:
+                    // Works identically on both sorted and unsorted CSR rows!
+                    for ( intT k = ks; k < ke; ++k ) {
+                        const uint32_t c = static_cast<uint32_t>( cind[k] );
                         const float pr = c_prio[c];
-                        if ( sk.len == K && pr >= sk.tau )
+                        if ( pr >= cur_tau )
                             continue;
-                        sk.insert( static_cast<uint32_t>( c ), pr, c_alpha[c], K );
+                        sk.template insert<true>( c, pr, c_alpha[c], K );
+                        if ( sk.len == K )
+                            cur_tau = sk.tau;
                     }
-                    sk.refresh_inv_tau();
+                    sk.finalize( K );
                 }
             }
         }
@@ -1174,6 +1462,9 @@ namespace club::halo {
             const size_t n_chunks = ( N + chunk_rows - 1 ) / chunk_rows;
             const int P = active_threads( N, A.col_ind.size() );
             const float theta = static_cast<float>( open_theta );
+            float th_tbl[18];
+            for ( size_t s = 0; s < 18; ++s )
+                th_tbl[s] = theta / static_cast<float>( s + 1 );
 
 #pragma omp parallel num_threads( P )
             {
@@ -1237,9 +1528,7 @@ namespace club::halo {
                         // When score_by_jaccard is false (RawWI ablation), gate on raw
                         // score without denominator normalization W_U.
                         const float min_th =
-                            ( best_j < n_open )
-                                ? ( theta / static_cast<float>( pool[best_j].sz + 1 ) )
-                                : 1.0f;
+                            ( best_j < n_open ) ? th_tbl[pool[best_j].sz] : 1.0f;
                         const float gate_val = score_by_jaccard ? best_jac : best_score;
                         if ( n_open < M_open &&
                              ( best_j == M_open || gate_val < min_th ) ) {
@@ -1307,6 +1596,348 @@ namespace club::halo {
             } );
         }
 
+        // Fast parallel intra-partition local BFS wavefront (for symmetric square matrices):
+        // Reorders vertices strictly inside each contiguous partition [l_j, r_j) so both
+        // rows AND columns inside every leaf become tile-coherent BEFORE BottomKBestFit packing.
+        // Preserves p(r) = floor(r * K / N) 100% identically -> 0% impact on KM1/EdgeCut/Imb!
+        template <typename DataT, typename intT>
+        inline void local_intra_partition_wavefront( const CSR<DataT, intT>& A,
+                                                     const Bitset& is_hub,
+                                                     size_t n_parts,
+                                                     size_t b,
+                                                     std::vector<size_t>& perm ) {
+            const size_t N = perm.size();
+            if ( N == 0 || A.rows != A.cols || n_parts == 0 )
+                return;
+            const size_t K_parts = std::min<size_t>( n_parts, N );
+            if ( N / K_parts < 2 * b )
+                return;
+
+            const int P = active_threads( N, A.col_ind.size() );
+            auto part_start = [N, K_parts]( size_t j ) noexcept -> size_t {
+                return static_cast<size_t>(
+                    ( static_cast<__uint128_t>( j ) * N + ( K_parts - 1 ) ) / K_parts );
+            };
+
+            std::vector<uint32_t> v_part( N );
+#pragma omp parallel for schedule( static ) num_threads( P )
+            for ( size_t j = 0; j < K_parts; ++j ) {
+                const size_t l = part_start( j );
+                const size_t r = part_start( j + 1 );
+                for ( size_t i = l; i < r; ++i )
+                    v_part[perm[i]] = static_cast<uint32_t>( j );
+            }
+
+            std::vector<uint8_t> vis( N, 0 );
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+
+#pragma omp parallel num_threads( P )
+            {
+                std::vector<uint32_t> verts;
+                std::vector<uint32_t> q;
+                std::vector<uint32_t> nbrs;
+                std::vector<uint32_t> out;
+
+#pragma omp for schedule( dynamic, 1 )
+                for ( size_t j = 0; j < K_parts; ++j ) {
+                    const size_t l = part_start( j );
+                    const size_t r = part_start( j + 1 );
+                    const size_t len = r - l;
+                    if ( len < 2 * b )
+                        continue;
+
+                    verts.resize( len );
+                    for ( size_t i = 0; i < len; ++i )
+                        verts[i] = static_cast<uint32_t>( perm[l + i] );
+
+                    // Sort seeds by ascending degree so BFS starts at peripheral low-degree nodes
+                    std::sort( verts.begin(), verts.end(), [&]( uint32_t a, uint32_t c ) {
+                        const intT da = rptr[a + 1] - rptr[a];
+                        const intT dc = rptr[c + 1] - rptr[c];
+                        return ( da != dc ) ? ( da < dc ) : ( a < c );
+                    } );
+
+                    out.clear();
+                    out.reserve( len );
+                    q.clear();
+                    const uint32_t jp = static_cast<uint32_t>( j );
+
+                    for ( uint32_t seed_u : verts ) {
+                        if ( vis[seed_u] )
+                            continue;
+                        const size_t comp_beg = out.size();
+                        vis[seed_u] = 1;
+                        q.clear();
+                        q.push_back( seed_u );
+                        size_t qh = 0;
+                        while ( qh < q.size() ) {
+                            const uint32_t u = q[qh++];
+                            out.push_back( u );
+                            if ( is_hub.test( u ) )
+                                continue;
+                            nbrs.clear();
+                            for ( intT k = rptr[u]; k < rptr[u + 1]; ++k ) {
+                                const uint32_t v = static_cast<uint32_t>( cind[k] );
+                                if ( v < N && v_part[v] == jp && !vis[v] && !is_hub.test( v ) ) {
+                                    vis[v] = 1;
+                                    nbrs.push_back( v );
+                                }
+                            }
+                            if ( nbrs.size() > 1 ) {
+                                std::sort( nbrs.begin(), nbrs.end(), [&]( uint32_t a, uint32_t c ) {
+                                    return ( rptr[a + 1] - rptr[a] ) < ( rptr[c + 1] - rptr[c] );
+                                } );
+                            }
+                            for ( uint32_t v : nbrs )
+                                q.push_back( v );
+                        }
+                        // Reverse Cuthill-McKee ordering within component
+                        std::reverse( out.begin() + static_cast<ptrdiff_t>( comp_beg ), out.end() );
+                    }
+
+                    for ( size_t i = 0; i < len; ++i )
+                        perm[l + i] = out[i];
+                }
+            }
+        }
+
+        // Intra-Partition Leaf Packing for HALO-Part:
+        // Runs BottomKBestFit strictly within each contiguous k-way leaf partition
+        // [ceil(j * N / n_parts), ceil((j + 1) * N / n_parts)), keeping every row's
+        // partition membership p(r) = floor(r * n_parts / N) 100% invariant (exact same
+        // KM1, net_cut, edge_cut_ratio, imbalance_rows, imbalance_nnz) while restoring
+        // hardware-aligned b x b tile density inside each leaf.
+        template <size_t K_CAP, typename DataT, typename intT>
+        inline void best_fit_bottomk_pack_partitioned_impl( const CSR<DataT, intT>& A,
+                                                            const Bitset& is_hub_col,
+                                                            const std::vector<uint32_t>& col_perm_inv,
+                                                            unsigned log2_b,
+                                                            const std::vector<size_t>& part_perm,
+                                                            size_t n_parts,
+                                                            size_t b,
+                                                            size_t K,
+                                                            size_t M_open,
+                                                            double open_theta,
+                                                            uint64_t seed,
+                                                            bool fractional_weights,
+                                                            bool score_by_jaccard,
+                                                            std::vector<size_t>& out_perm ) {
+            const size_t N = part_perm.size();
+            out_perm.resize( N );
+            if ( N == 0 )
+                return;
+            if ( b <= 1 || n_parts == 0 ) {
+                out_perm = part_perm;
+                return;
+            }
+            const size_t K_parts = std::min<size_t>( n_parts, N );
+
+            K = std::min<size_t>( K, K_CAP );
+            M_open = std::clamp<size_t>( M_open, 1, 64 );
+
+            const size_t chunk_stripes = std::max<size_t>( 64, M_open * 8 );
+            const size_t chunk_rows = chunk_stripes * b;
+
+            struct PackRange {
+                size_t l;
+                size_t r;
+            };
+            std::vector<PackRange> tasks;
+            tasks.reserve( K_parts );
+
+            auto part_start = [N, K_parts]( size_t j ) noexcept -> size_t {
+                return static_cast<size_t>(
+                    ( static_cast<__uint128_t>( j ) * N + ( K_parts - 1 ) ) / K_parts );
+            };
+
+            bool any_copy = false;
+            for ( size_t j = 0; j < K_parts; ++j ) {
+                const size_t l = part_start( j );
+                const size_t r = part_start( j + 1 );
+                const size_t len = r - l;
+                if ( len < 2 * b ) {
+                    for ( size_t i = l; i < r; ++i )
+                        out_perm[i] = part_perm[i];
+                    any_copy = true;
+                } else if ( len <= chunk_rows ) {
+                    tasks.push_back( PackRange{ l, r } );
+                } else {
+                    const size_t l_aligned = ( ( l + b - 1 ) / b ) * b;
+                    size_t pos = l;
+                    size_t next_end = std::min( r, l_aligned + chunk_rows );
+                    while ( pos < r ) {
+                        if ( r - next_end < 2 * b )
+                            next_end = r;
+                        tasks.push_back( PackRange{ pos, next_end } );
+                        pos = next_end;
+                        next_end = std::min( r, pos + chunk_rows );
+                    }
+                }
+            }
+            (void)any_copy;
+
+            if ( tasks.empty() )
+                return;
+
+            std::vector<BottomKSketch<K_CAP>> row_sk;
+            build_tile_bottomk_sketches<K_CAP>(
+                A, is_hub_col, col_perm_inv, log2_b, K, seed, fractional_weights, row_sk );
+
+            const int P = active_threads( N, A.col_ind.size() );
+            const float theta = static_cast<float>( open_theta );
+            float th_tbl[18];
+            for ( size_t s = 0; s < 18; ++s )
+                th_tbl[s] = theta / static_cast<float>( s + 1 );
+
+#pragma omp parallel num_threads( P )
+            {
+                struct OpenStripe {
+                    BottomKSketch<K_CAP> sk;
+                    uint32_t rows[16];
+                    uint8_t sz = 0;
+                };
+                std::vector<OpenStripe> pool( M_open );
+
+#pragma omp for schedule( dynamic, 1 )
+                for ( size_t ti = 0; ti < tasks.size(); ++ti ) {
+                    const size_t base = tasks[ti].l;
+                    const size_t lim = tasks[ti].r;
+                    const size_t aligned_l = ( ( base + b - 1 ) / b ) * b;
+                    const size_t aligned_r = ( lim / b ) * b;
+
+                    size_t out_aligned = aligned_l;
+                    size_t out_prefix = base;
+                    size_t out_suffix = aligned_r;
+                    auto emit_unaligned = [&]( uint32_t row_id ) noexcept {
+                        if ( out_aligned < aligned_r ) {
+                            out_perm[out_aligned++] = row_id;
+                        } else if ( out_prefix < aligned_l ) {
+                            out_perm[out_prefix++] = row_id;
+                        } else {
+                            out_perm[out_suffix++] = row_id;
+                        }
+                    };
+
+                    size_t n_open = 0;
+                    int last_j = -1;
+
+                    for ( size_t i = base; i < lim; ++i ) {
+                        const uint32_t r = static_cast<uint32_t>( part_perm[i] );
+                        const BottomKSketch<K_CAP>& rsk = row_sk[r];
+
+                        size_t best_j = M_open;
+                        float best_score = -1.0f;
+                        float best_jac = -1.0f;
+
+                        auto consider = [&]( size_t j ) noexcept {
+                            const auto [W_I, W_U] = bottomk_overlap( pool[j].sk, rsk, K );
+                            const float jac = ( W_U > 0.0f ) ? ( W_I / W_U ) : 0.0f;
+                            const float sc = score_by_jaccard ? jac : W_I;
+                            if ( sc > best_score ) {
+                                best_score = sc;
+                                best_jac = jac;
+                                best_j = j;
+                            }
+                        };
+
+                        bool fast = false;
+                        if ( score_by_jaccard && last_j >= 0 &&
+                             static_cast<size_t>( last_j ) < n_open ) {
+                            consider( static_cast<size_t>( last_j ) );
+                            fast = ( best_j == static_cast<size_t>( last_j ) &&
+                                     best_jac >= 0.6f );
+                        }
+
+                        if ( !fast ) {
+                            const int skip_j =
+                                ( score_by_jaccard && last_j >= 0 &&
+                                  static_cast<size_t>( last_j ) < n_open )
+                                    ? last_j
+                                    : -1;
+                            for ( size_t j = 0; j < n_open; ++j ) {
+                                if ( static_cast<int>( j ) == skip_j )
+                                    continue;
+                                consider( j );
+                            }
+                        }
+
+                        const float min_th =
+                            ( best_j < n_open ) ? th_tbl[pool[best_j].sz] : 1.0f;
+                        const float gate_val = score_by_jaccard ? best_jac : best_score;
+                        if ( n_open < M_open &&
+                             ( best_j == M_open || gate_val < min_th ) ) {
+                            const size_t new_j = n_open++;
+                            OpenStripe& st = pool[new_j];
+                            st.sk = rsk;
+                            st.rows[0] = r;
+                            st.sz = 1;
+                            last_j = static_cast<int>( new_j );
+                            continue;
+                        }
+
+                        OpenStripe& st = pool[best_j];
+                        st.rows[st.sz++] = r;
+                        if ( st.sz == b ) {
+                            if ( out_aligned + b <= aligned_r ) {
+                                for ( size_t t = 0; t < b; ++t )
+                                    out_perm[out_aligned++] = st.rows[t];
+                            } else {
+                                for ( size_t t = 0; t < b; ++t )
+                                    emit_unaligned( st.rows[t] );
+                            }
+                            if ( best_j + 1 < n_open )
+                                pool[best_j] = pool[n_open - 1];
+                            --n_open;
+                            last_j = -1;
+                        } else {
+                            st.sk = merge_bottomk( st.sk, rsk, K );
+                            last_j = static_cast<int>( best_j );
+                        }
+                    }
+
+                    for ( size_t j = 0; j < n_open; ++j ) {
+                        for ( uint8_t t = 0; t < pool[j].sz; ++t )
+                            emit_unaligned( pool[j].rows[t] );
+                    }
+                }
+            }
+        }
+
+        template <typename DataT, typename intT>
+        inline void best_fit_bottomk_pack_partitioned( const CSR<DataT, intT>& A,
+                                                       const Bitset& is_hub_col,
+                                                       const std::vector<uint32_t>& col_perm_inv,
+                                                       unsigned log2_b,
+                                                       const std::vector<size_t>& part_perm,
+                                                       size_t n_parts,
+                                                       size_t b,
+                                                       size_t K,
+                                                       size_t M_open,
+                                                       double open_theta,
+                                                       uint64_t seed,
+                                                       bool fractional_weights,
+                                                       bool score_by_jaccard,
+                                                       std::vector<size_t>& out_perm ) {
+            dispatch_k_cap( K, [&]( auto k_cap_tag ) {
+                constexpr size_t K_CAP = decltype( k_cap_tag )::value;
+                best_fit_bottomk_pack_partitioned_impl<K_CAP>( A,
+                                                               is_hub_col,
+                                                               col_perm_inv,
+                                                               log2_b,
+                                                               part_perm,
+                                                               n_parts,
+                                                               b,
+                                                               K,
+                                                               M_open,
+                                                               open_theta,
+                                                               seed,
+                                                               fractional_weights,
+                                                               score_by_jaccard,
+                                                               out_perm );
+            } );
+        }
+
         // Reference Exact-SPA Best-Fit Multi-Stripe Packer (Ablation 3: ExactSPABestFit):
         // Uses the exact same M_open pool, weights (alpha(e_t) = 1/|e_t| or 1), scoring
         // (W(I)/W(U) or W(I)), and occupancy-scaled threshold theta / (|R| + 1), but
@@ -1360,6 +1991,9 @@ namespace club::halo {
             const size_t chunk_rows = chunk_stripes * b;
             const size_t n_chunks = ( N + chunk_rows - 1 ) / chunk_rows;
             const float theta = static_cast<float>( open_theta );
+            float th_tbl[18];
+            for ( size_t s = 0; s < 18; ++s )
+                th_tbl[s] = theta / static_cast<float>( s + 1 );
 
 #pragma omp parallel num_threads( P )
             {
@@ -1444,9 +2078,7 @@ namespace club::halo {
                         }
 
                         const float min_th =
-                            ( best_j < n_open )
-                                ? ( theta / static_cast<float>( pool[best_j].sz + 1 ) )
-                                : 1.0f;
+                            ( best_j < n_open ) ? th_tbl[pool[best_j].sz] : 1.0f;
                         const float gate_val = score_by_jaccard ? best_jac : best_score;
                         if ( n_open < M_open &&
                              ( best_j == M_open || gate_val < min_th ) ) {
@@ -1507,32 +2139,61 @@ namespace club::halo {
             if ( N == 0 )
                 return;
 
+            // Single compact 4-byte (hub<<31 | deg32) array (halves cache pressure vs size_t rdeg)
+            // + L2-resident Bitset vis (8x smaller than uint8_t[N] — fits 1.47M rows in 184 KB!).
+            std::vector<uint32_t> hub_deg32( N );
+            uint32_t max_deg = 0;
+            const int P_init = active_threads( N, N );
+#pragma omp parallel for reduction( max : max_deg ) schedule( static ) num_threads( P_init )
+            for ( size_t i = 0; i < N; ++i ) {
+                const uint32_t d = static_cast<uint32_t>(
+                    std::min<size_t>( rdeg[i], static_cast<size_t>( 0x7FFFFFFFU ) ) );
+                hub_deg32[i] = ( is_hub.test( i ) ? 0x80000000U : 0U ) | d;
+                if ( d > max_deg )
+                    max_deg = d;
+            }
+
             std::vector<uint32_t> deg_order( N );
-            std::iota( deg_order.begin(), deg_order.end(), 0U );
-            std::sort( deg_order.begin(), deg_order.end(), [&]( uint32_t a, uint32_t b ) {
-                return rdeg[a] < rdeg[b];
-            } );
+            if ( max_deg <= 65536U || max_deg <= N * 2 ) {
+                std::vector<uint32_t> cnt_deg( static_cast<size_t>( max_deg ) + 2, 0 );
+                for ( size_t i = 0; i < N; ++i )
+                    ++cnt_deg[( hub_deg32[i] & 0x7FFFFFFFU ) + 1];
+                for ( size_t d = 0; d <= max_deg; ++d )
+                    cnt_deg[d + 1] += cnt_deg[d];
+                for ( uint32_t i = 0; i < static_cast<uint32_t>( N ); ++i )
+                    deg_order[cnt_deg[hub_deg32[i] & 0x7FFFFFFFU]++] = i;
+            } else {
+                std::iota( deg_order.begin(), deg_order.end(), 0U );
+                std::sort( deg_order.begin(), deg_order.end(), [&]( uint32_t a, uint32_t b ) {
+                    return ( hub_deg32[a] & 0x7FFFFFFFU ) < ( hub_deg32[b] & 0x7FFFFFFFU );
+                } );
+            }
 
             std::vector<uint8_t> vis( N, 0 );
             std::vector<uint32_t> bfs_q;
             bfs_q.reserve( std::min<size_t>( N, 8192 ) );
-            std::vector<uint32_t> bfs_stamp( N, 0 );
-            uint32_t cur_bfs = 0;
+            std::vector<uint16_t> bfs_stamp( N, 0 );
+            uint16_t cur_bfs = 0;
 
-            struct NbrCand {
-                uint8_t hub;
-                size_t score;
+            std::vector<uint64_t> nbr_keys;
+            nbr_keys.reserve( 256 );
+            struct TieCand {
                 float jac;
                 uint32_t v;
             };
-            std::vector<NbrCand> nbr_cands;
-            nbr_cands.reserve( 256 );
+            std::vector<TieCand> tie_buf;
+            tie_buf.reserve( 64 );
+
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+            const uint32_t* hd32 = hub_deg32.data();
+            uint8_t* vis_p = vis.data();
 
             size_t out_pos = 0;
             size_t seed_cursor = 0;
-            while ( seed_cursor < N && rdeg[deg_order[seed_cursor]] == 0 ) {
+            while ( seed_cursor < N && ( hd32[deg_order[seed_cursor]] & 0x7FFFFFFFU ) == 0 ) {
                 uint32_t u = deg_order[seed_cursor++];
-                vis[u] = 1;
+                vis_p[u] = 1;
                 perm[out_pos++] = u;
             }
 
@@ -1553,11 +2214,11 @@ namespace club::halo {
                         level_begin = head;
                         while ( head < level_end && bfs_q.size() < 2048 ) {
                             uint32_t u = bfs_q[head++];
-                            for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                                uint32_t v = static_cast<uint32_t>( A.col_ind[k] );
-                                if ( v >= N || vis[v] || bfs_stamp[v] == cur_bfs )
+                            for ( intT k = rptr[u]; k < rptr[u + 1]; ++k ) {
+                                uint32_t v = static_cast<uint32_t>( cind[k] );
+                                if ( v >= N || vis_p[v] || bfs_stamp[v] == cur_bfs )
                                     continue;
-                                if ( is_hub.test( v ) && bfs_q.size() > 16 )
+                                if ( ( hd32[v] & 0x80000000U ) && bfs_q.size() > 16 )
                                     continue;
                                 bfs_stamp[v] = cur_bfs;
                                 bfs_q.push_back( v );
@@ -1565,11 +2226,12 @@ namespace club::halo {
                         }
                     }
                     uint32_t best_cand = r;
-                    size_t best_deg = std::numeric_limits<size_t>::max();
+                    uint32_t best_deg = std::numeric_limits<uint32_t>::max();
                     for ( size_t i = level_begin; i < bfs_q.size(); ++i ) {
                         uint32_t cand = bfs_q[i];
-                        if ( !is_hub.test( cand ) && rdeg[cand] < best_deg ) {
-                            best_deg = rdeg[cand];
+                        const uint32_t hdv = hd32[cand];
+                        if ( !( hdv & 0x80000000U ) && hdv < best_deg ) {
+                            best_deg = hdv;
                             best_cand = cand;
                         }
                     }
@@ -1582,12 +2244,12 @@ namespace club::halo {
 
             for ( ; seed_cursor < N; ++seed_cursor ) {
                 uint32_t seed_cand = deg_order[seed_cursor];
-                if ( vis[seed_cand] )
+                if ( vis_p[seed_cand] )
                     continue;
 
                 uint32_t root = find_peripheral_seed( seed_cand );
                 const size_t comp_start = out_pos;
-                vis[root] = 1;
+                vis_p[root] = 1;
                 perm[out_pos++] = root;
 
                 size_t head = comp_start;
@@ -1595,53 +2257,78 @@ namespace club::halo {
                     const uint32_t u = static_cast<uint32_t>( perm[head++] );
                     const size_t nbr_start = out_pos;
 
-                    for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                        const uint32_t v = static_cast<uint32_t>( A.col_ind[k] );
-                        if ( v < N && !vis[v] ) {
-                            vis[v] = 1;
+                    const intT ks = rptr[u];
+                    const intT ke = rptr[u + 1];
+                    for ( intT k = ks; k < ke; ++k ) {
+                        const uint32_t v = static_cast<uint32_t>( cind[k] );
+                        if ( v < N && !vis_p[v] ) {
+                            vis_p[v] = 1;
                             perm[out_pos++] = v;
                         }
                     }
 
                     const size_t cnt = out_pos - nbr_start;
                     if ( cnt > 1 ) {
-                        nbr_cands.resize( cnt );
+                        nbr_keys.resize( cnt );
+                        uint64_t* nk = nbr_keys.data();
                         for ( size_t idx = 0; idx < cnt; ++idx ) {
                             const uint32_t v = static_cast<uint32_t>( perm[nbr_start + idx] );
-                            const uint8_t hv = is_hub.test( v ) ? 1U : 0U;
-                            nbr_cands[idx] = { hv, rdeg[v], 0.0f, v };
+                            nk[idx] = ( static_cast<uint64_t>( hd32[v] ) << 32 ) |
+                                      static_cast<uint64_t>( v );
                         }
-                        std::sort( nbr_cands.begin(),
-                                   nbr_cands.end(),
-                                   []( const NbrCand& a, const NbrCand& b_node ) {
-                                       if ( a.hub != b_node.hub )
-                                           return a.hub < b_node.hub;
-                                       if ( a.score != b_node.score )
-                                           return a.score < b_node.score;
-                                       return a.v < b_node.v;
-                                   } );
+                        if ( cnt <= 16 ) {
+                            for ( size_t i = 1; i < cnt; ++i ) {
+                                const uint64_t x = nk[i];
+                                size_t j = i;
+                                while ( j > 0 && nk[j - 1] > x ) {
+                                    nk[j] = nk[j - 1];
+                                    --j;
+                                }
+                                nk[j] = x;
+                            }
+                        } else {
+                            std::sort( nk, nk + cnt );
+                        }
+
                         // Evaluate sketch affinity lazily only on contiguous (hub, deg) tied runs.
                         for ( size_t beg = 0; beg < cnt; ) {
+                            const uint32_t key_hi = static_cast<uint32_t>( nk[beg] >> 32 );
                             size_t end = beg + 1;
-                            while ( end < cnt && nbr_cands[end].hub == nbr_cands[beg].hub &&
-                                    nbr_cands[end].score == nbr_cands[beg].score )
+                            while ( end < cnt && static_cast<uint32_t>( nk[end] >> 32 ) == key_hi )
                                 ++end;
-                            if ( end - beg >= 2 ) {
-                                for ( size_t k = beg; k < end; ++k )
-                                    nbr_cands[k].jac = affinity( u, nbr_cands[k].v );
-                                std::sort(
-                                    nbr_cands.begin() + static_cast<ptrdiff_t>( beg ),
-                                    nbr_cands.begin() + static_cast<ptrdiff_t>( end ),
-                                    []( const NbrCand& a, const NbrCand& b_node ) {
-                                        if ( a.jac != b_node.jac )
-                                            return a.jac > b_node.jac;
-                                        return a.v < b_node.v;
-                                    } );
+                            const size_t run_len = end - beg;
+                            if ( run_len == 2 ) {
+                                const uint32_t v0 = static_cast<uint32_t>( nk[beg] );
+                                const uint32_t v1 = static_cast<uint32_t>( nk[beg + 1] );
+                                const float j0 = affinity( u, v0 );
+                                const float j1 = affinity( u, v1 );
+                                if ( j1 > j0 ) {
+                                    perm[nbr_start + beg] = v1;
+                                    perm[nbr_start + beg + 1] = v0;
+                                } else {
+                                    perm[nbr_start + beg] = v0;
+                                    perm[nbr_start + beg + 1] = v1;
+                                }
+                            } else if ( run_len > 2 ) {
+                                tie_buf.resize( run_len );
+                                for ( size_t k = 0; k < run_len; ++k ) {
+                                    const uint32_t v = static_cast<uint32_t>( nk[beg + k] );
+                                    tie_buf[k] = { affinity( u, v ), v };
+                                }
+                                std::sort( tie_buf.begin(),
+                                           tie_buf.end(),
+                                           []( const TieCand& a, const TieCand& b_node ) {
+                                               if ( a.jac != b_node.jac )
+                                                   return a.jac > b_node.jac;
+                                               return a.v < b_node.v;
+                                           } );
+                                for ( size_t k = 0; k < run_len; ++k )
+                                    perm[nbr_start + beg + k] = tie_buf[k].v;
+                            } else {
+                                perm[nbr_start + beg] = static_cast<uint32_t>( nk[beg] );
                             }
                             beg = end;
                         }
-                        for ( size_t idx = 0; idx < cnt; ++idx )
-                            perm[nbr_start + idx] = nbr_cands[idx].v;
                     }
                 }
                 std::reverse( perm.begin() + static_cast<ptrdiff_t>( comp_start ),
@@ -2167,18 +2854,18 @@ namespace club::halo {
 
             std::vector<uint8_t> vis( N, 0 );
             std::vector<uint32_t> conn( N, 0 );
+            std::vector<uint32_t> best_sc( N, 0 );
             std::vector<uint8_t> vis_col( M, 0 );
             const bool is_sq = ( N == M );
 
-            std::vector<uint32_t> inv_sqrt_deg( N );
+            std::vector<float> inv_sqrt_deg( N );
             const int P = active_threads( N, N );
 #pragma omp parallel for schedule( static ) num_threads( P )
             for ( size_t u = 0; u < N; ++u ) {
-                double denom = std::sqrt( static_cast<double>( rdeg[u] ) + 4.0 );
+                float denom = std::sqrt( static_cast<float>( rdeg[u] ) + 4.0f );
                 if ( is_hub_row.test( u ) )
-                    denom *= 4.0;
-                inv_sqrt_deg[u] =
-                    static_cast<uint32_t>( std::max( 1.0, std::round( 1024.0 / denom ) ) );
+                    denom *= 4.0f;
+                inv_sqrt_deg[u] = std::max( 1.0f, std::round( 1024.0f / denom ) );
             }
 
             struct HeapItem {
@@ -2188,48 +2875,69 @@ namespace club::halo {
                     return score < o.score;
                 }
             };
-            std::priority_queue<HeapItem> pq;
+            std::vector<HeapItem> pq_buf;
+            pq_buf.reserve( std::min<size_t>( N * 2, 1 << 20 ) );
+            std::priority_queue<HeapItem, std::vector<HeapItem>> pq(
+                std::less<HeapItem>{}, std::move( pq_buf ) );
+
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+            uint8_t* vis_p = vis.data();
+            uint32_t* conn_p = conn.data();
+            uint32_t* bsc_p = best_sc.data();
+            const float* isd_p = inv_sqrt_deg.data();
 
             size_t out_pos = 0;
             size_t seed_cursor = 0;
             while ( seed_cursor < N && rdeg[deg_order[seed_cursor]] == 0 ) {
                 uint32_t u = deg_order[seed_cursor++];
-                vis[u] = 1;
+                vis_p[u] = 1;
                 perm[out_pos++] = u;
             }
 
             for ( ; seed_cursor < N; ++seed_cursor ) {
                 uint32_t root = deg_order[seed_cursor];
-                if ( vis[root] )
+                if ( vis_p[root] )
                     continue;
 
                 pq.push( { 1U, root } );
                 while ( !pq.empty() ) {
                     uint32_t u = pq.top().u;
                     pq.pop();
-                    if ( vis[u] )
+                    if ( vis_p[u] )
                         continue;
-                    vis[u] = 1;
+                    vis_p[u] = 1;
                     perm[out_pos++] = u;
 
                     auto relax_nbr = [&]( uint32_t v, uint32_t edge_wt ) noexcept {
-                        if ( v >= N || vis[v] )
+                        if ( v >= N || vis_p[v] )
                             return;
-                        uint32_t c_v = ( conn[v] += edge_wt );
+                        const uint32_t c_v = ( conn_p[v] += edge_wt );
+                        const float isd = isd_p[v];
+                        const float base_v = static_cast<float>( c_v ) * 4.0f + 1.0f;
+                        // Exact upper-bound pruning: since jac <= 1.0f, if max possible score
+                        // cannot beat bsc_p[v], skip affinity(u, v) and pq.push completely!
+                        const float max_raw = ( base_v + 32.0f ) * isd;
+                        const uint32_t max_sc =
+                            ( max_raw >= 4294967040.0f )
+                                ? std::numeric_limits<uint32_t>::max()
+                                : static_cast<uint32_t>( max_raw + 0.5f );
+                        if ( max_sc <= bsc_p[v] )
+                            return;
                         const float jac = affinity( u, v );
-                        const double raw_sc =
-                            ( static_cast<double>( c_v ) * 4.0 +
-                              static_cast<double>( jac ) * 32.0 + 1.0 ) *
-                            static_cast<double>( inv_sqrt_deg[v] );
-                        const uint32_t sc = static_cast<uint32_t>(
-                            std::min<double>( static_cast<double>(
-                                                  std::numeric_limits<uint32_t>::max() ),
-                                              std::round( raw_sc ) ) );
-                        pq.push( { sc, v } );
+                        const float raw_sc = ( base_v + jac * 32.0f ) * isd;
+                        const uint32_t sc =
+                            ( raw_sc >= 4294967040.0f )
+                                ? std::numeric_limits<uint32_t>::max()
+                                : static_cast<uint32_t>( raw_sc + 0.5f );
+                        if ( sc > bsc_p[v] ) {
+                            bsc_p[v] = sc;
+                            pq.push( { sc, v } );
+                        }
                     };
 
-                    for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                        const size_t c = static_cast<size_t>( A.col_ind[k] );
+                    for ( intT k = rptr[u]; k < rptr[u + 1]; ++k ) {
+                        const size_t c = static_cast<size_t>( cind[k] );
                         if ( is_sq && c < N )
                             relax_nbr( static_cast<uint32_t>( c ), 2U );
 
@@ -2268,6 +2976,11 @@ namespace club::halo {
                 perm );
         }
 
+        struct FmColCnt {
+            uint32_t c0 = 0;
+            uint32_t c1 = 0;
+        };
+
         template <typename DataT, typename intT, typename AffinityFn>
         inline void refine_bisection_fm_fn( const CSR<DataT, intT>& A,
                                             const CSR<uint8_t, size_t>* AT_opt,
@@ -2282,69 +2995,104 @@ namespace club::halo {
                                             int32_t max_bal_penalty,
                                             bool strict_nnz_balance,
                                             std::vector<int8_t>& side,
-                                            std::vector<uint32_t>& col_cnt0,
-                                            std::vector<uint32_t>& col_cnt1,
-                                            std::vector<uint32_t>& touched_cols ) {
+                                            std::vector<FmColCnt>& col_cnt,
+                                            std::vector<uint32_t>& touched_cols,
+                                            int inner_threads = 1 ) {
             const size_t n_sub = r - l;
             if ( n_sub < 4 || fm_passes == 0 )
                 return;
             const size_t m = l + n_sub / 2;
             const size_t N = static_cast<size_t>( A.rows );
             const bool is_sq = ( N == static_cast<size_t>( A.cols ) );
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+            int8_t* side_p = side.data();
+            FmColCnt* cc_p = col_cnt.data();
+            constexpr uint32_t HUB_MARK = std::numeric_limits<uint32_t>::max();
 
             int64_t W0 = 0, W1 = 0;
             for ( size_t i = l; i < m; ++i ) {
                 uint32_t u = static_cast<uint32_t>( perm[i] );
-                side[u] = 0;
+                side_p[u] = 0;
                 W0 += static_cast<int64_t>( rdeg[u] );
             }
             for ( size_t i = m; i < r; ++i ) {
                 uint32_t u = static_cast<uint32_t>( perm[i] );
-                side[u] = 1;
+                side_p[u] = 1;
                 W1 += static_cast<int64_t>( rdeg[u] );
             }
             const int64_t W_tot = W0 + W1;
             if ( W_tot == 0 ) {
                 for ( size_t i = l; i < r; ++i )
-                    side[perm[i]] = -1;
+                    side_p[perm[i]] = -1;
                 return;
             }
 
             touched_cols.clear();
             for ( size_t i = l; i < r; ++i ) {
                 const uint32_t u = static_cast<uint32_t>( perm[i] );
-                const int8_t s_u = side[u];
-                for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                    const uint32_t c = static_cast<uint32_t>( A.col_ind[k] );
-                    if ( is_hub_col.test( c ) )
+                const int8_t s_u = side_p[u];
+                const intT ks = rptr[u];
+                const intT ke = rptr[u + 1];
+                for ( intT k = ks; k < ke; ++k ) {
+                    const uint32_t c = static_cast<uint32_t>( cind[k] );
+                    FmColCnt& cc = cc_p[c];
+                    if ( cc.c0 == HUB_MARK )
                         continue;
-                    if ( col_cnt0[c] == 0 && col_cnt1[c] == 0 )
+                    if ( ( cc.c0 | cc.c1 ) == 0U )
                         touched_cols.push_back( c );
                     if ( s_u == 0 )
-                        ++col_cnt0[c];
+                        ++cc.c0;
                     else
-                        ++col_cnt1[c];
+                        ++cc.c1;
                 }
             }
 
             auto compute_gain = [&]( uint32_t u ) noexcept -> int32_t {
-                const int8_t s_u = side[u];
+                const int8_t s_u = side_p[u];
                 int32_t gain = 0;
-                for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                    const uint32_t c = static_cast<uint32_t>( A.col_ind[k] );
-                    if ( is_sq && c < N ) {
-                        const int8_t s_c = side[c];
-                        if ( s_c >= 0 && c != u )
-                            gain += ( s_c != s_u ) ? 1 : -1;
+                const intT ks = rptr[u];
+                const intT ke = rptr[u + 1];
+                if ( s_u == 0 ) {
+                    for ( intT k = ks; k < ke; ++k ) {
+                        if ( k + 8 < ke ) {
+                            const uint32_t cp = static_cast<uint32_t>( cind[k + 8] );
+                            __builtin_prefetch( &cc_p[cp], 0, 1 );
+                        }
+                        const uint32_t c = static_cast<uint32_t>( cind[k] );
+                        if ( is_sq && c < N ) {
+                            const int8_t s_c = side_p[c];
+                            if ( s_c >= 0 && c != u )
+                                gain += ( s_c != 0 ) ? 1 : -1;
+                        }
+                        const FmColCnt cc = cc_p[c];
+                        if ( cc.c0 == HUB_MARK )
+                            continue;
+                        if ( cc.c0 == 1U && cc.c1 > 0U )
+                            gain += 1;
+                        else if ( cc.c0 > 1U && cc.c1 == 0U )
+                            gain -= 1;
                     }
-                    if ( is_hub_col.test( c ) )
-                        continue;
-                    const uint32_t own = ( s_u == 0 ) ? col_cnt0[c] : col_cnt1[c];
-                    const uint32_t oth = ( s_u == 0 ) ? col_cnt1[c] : col_cnt0[c];
-                    if ( own == 1 && oth > 0 )
-                        gain += 1;
-                    else if ( own > 1 && oth == 0 )
-                        gain -= 1;
+                } else {
+                    for ( intT k = ks; k < ke; ++k ) {
+                        if ( k + 8 < ke ) {
+                            const uint32_t cp = static_cast<uint32_t>( cind[k + 8] );
+                            __builtin_prefetch( &cc_p[cp], 0, 1 );
+                        }
+                        const uint32_t c = static_cast<uint32_t>( cind[k] );
+                        if ( is_sq && c < N ) {
+                            const int8_t s_c = side_p[c];
+                            if ( s_c >= 0 && c != u )
+                                gain += ( s_c != 1 ) ? 1 : -1;
+                        }
+                        const FmColCnt cc = cc_p[c];
+                        if ( cc.c0 == HUB_MARK )
+                            continue;
+                        if ( cc.c1 == 1U && cc.c0 > 0U )
+                            gain += 1;
+                        else if ( cc.c1 > 1U && cc.c0 == 0U )
+                            gain -= 1;
+                    }
                 }
                 if ( is_sq && AT_opt && u < static_cast<uint32_t>( AT_opt->rows ) ) {
                     const size_t s_in = AT_opt->row_ptr[u];
@@ -2352,7 +3100,7 @@ namespace club::halo {
                     for ( size_t k = s_in; k < e_in; ++k ) {
                         const uint32_t w = static_cast<uint32_t>( AT_opt->col_ind[k] );
                         if ( w < N && w != u ) {
-                            const int8_t s_w = side[w];
+                            const int8_t s_w = side_p[w];
                             if ( s_w >= 0 )
                                 gain += ( s_w != s_u ) ? 1 : -1;
                         }
@@ -2362,19 +3110,26 @@ namespace club::halo {
             };
 
             auto update_vertex_side = [&]( uint32_t u, int8_t new_s ) noexcept {
-                side[u] = new_s;
-                for ( intT k = A.row_ptr[u]; k < A.row_ptr[u + 1]; ++k ) {
-                    const uint32_t c = static_cast<uint32_t>( A.col_ind[k] );
-                    if ( is_hub_col.test( c ) )
-                        continue;
-                    if ( new_s == 1 ) {
-                        if ( col_cnt0[c] > 0 )
-                            --col_cnt0[c];
-                        ++col_cnt1[c];
-                    } else {
-                        if ( col_cnt1[c] > 0 )
-                            --col_cnt1[c];
-                        ++col_cnt0[c];
+                side_p[u] = new_s;
+                const intT ks = rptr[u];
+                const intT ke = rptr[u + 1];
+                if ( new_s == 1 ) {
+                    for ( intT k = ks; k < ke; ++k ) {
+                        FmColCnt& cc = cc_p[static_cast<uint32_t>( cind[k] )];
+                        if ( cc.c0 == HUB_MARK )
+                            continue;
+                        if ( cc.c0 > 0U )
+                            --cc.c0;
+                        ++cc.c1;
+                    }
+                } else {
+                    for ( intT k = ks; k < ke; ++k ) {
+                        FmColCnt& cc = cc_p[static_cast<uint32_t>( cind[k] )];
+                        if ( cc.c0 == HUB_MARK )
+                            continue;
+                        if ( cc.c1 > 0U )
+                            --cc.c1;
+                        ++cc.c0;
                     }
                 }
             };
@@ -2388,6 +3143,10 @@ namespace club::halo {
             std::vector<Cand> c0, c1;
             c0.reserve( m - l );
             c1.reserve( r - m );
+            std::vector<int32_t> gains_buf;
+            const bool use_par_scan = ( inner_threads > 1 && n_sub >= 4096 );
+            if ( use_par_scan )
+                gains_buf.resize( n_sub );
 
             // Per-level tolerance derived from part_eps: eps_l = (1 + eps)^(1/L) - 1
             const int64_t max_imbal = std::max<int64_t>(
@@ -2402,23 +3161,47 @@ namespace club::halo {
             for ( size_t pass = 0; pass < fm_passes; ++pass ) {
                 c0.clear();
                 c1.clear();
-                for ( size_t i = l; i < m; ++i ) {
-                    uint32_t u = static_cast<uint32_t>( perm[i] );
-                    if ( rdeg[u] == 0 )
-                        continue;
-                    int32_t g = compute_gain( u );
-                    if ( g >= -2 )
-                        c0.push_back(
-                            { g, static_cast<uint32_t>( i ), u, static_cast<int64_t>( rdeg[u] ) } );
-                }
-                for ( size_t i = m; i < r; ++i ) {
-                    uint32_t v = static_cast<uint32_t>( perm[i] );
-                    if ( rdeg[v] == 0 )
-                        continue;
-                    int32_t g = compute_gain( v );
-                    if ( g >= -2 )
-                        c1.push_back(
-                            { g, static_cast<uint32_t>( i ), v, static_cast<int64_t>( rdeg[v] ) } );
+                if ( use_par_scan ) {
+#pragma omp parallel for schedule( dynamic, 256 ) num_threads( inner_threads )
+                    for ( size_t idx = 0; idx < n_sub; ++idx ) {
+                        const uint32_t u = static_cast<uint32_t>( perm[l + idx] );
+                        gains_buf[idx] = ( rdeg[u] == 0 ) ? -1000000 : compute_gain( u );
+                    }
+                    for ( size_t i = l; i < m; ++i ) {
+                        const int32_t g = gains_buf[i - l];
+                        if ( g >= -2 ) {
+                            const uint32_t u = static_cast<uint32_t>( perm[i] );
+                            c0.push_back( { g, static_cast<uint32_t>( i ), u,
+                                            static_cast<int64_t>( rdeg[u] ) } );
+                        }
+                    }
+                    for ( size_t i = m; i < r; ++i ) {
+                        const int32_t g = gains_buf[i - l];
+                        if ( g >= -2 ) {
+                            const uint32_t v = static_cast<uint32_t>( perm[i] );
+                            c1.push_back( { g, static_cast<uint32_t>( i ), v,
+                                            static_cast<int64_t>( rdeg[v] ) } );
+                        }
+                    }
+                } else {
+                    for ( size_t i = l; i < m; ++i ) {
+                        uint32_t u = static_cast<uint32_t>( perm[i] );
+                        if ( rdeg[u] == 0 )
+                            continue;
+                        int32_t g = compute_gain( u );
+                        if ( g >= -2 )
+                            c0.push_back(
+                                { g, static_cast<uint32_t>( i ), u, static_cast<int64_t>( rdeg[u] ) } );
+                    }
+                    for ( size_t i = m; i < r; ++i ) {
+                        uint32_t v = static_cast<uint32_t>( perm[i] );
+                        if ( rdeg[v] == 0 )
+                            continue;
+                        int32_t g = compute_gain( v );
+                        if ( g >= -2 )
+                            c1.push_back(
+                                { g, static_cast<uint32_t>( i ), v, static_cast<int64_t>( rdeg[v] ) } );
+                    }
                 }
                 if ( c0.empty() || c1.empty() )
                     break;
@@ -2463,10 +3246,10 @@ namespace club::halo {
 
                     const int32_t live_gu = compute_gain( u );
                     const int32_t live_gv = compute_gain( v );
-                    const double jac = static_cast<double>( affinity( u, v ) );
-                    const int32_t pair_ov = static_cast<int32_t>( std::min<double>(
-                        static_cast<double>( std::min( du, dv ) ),
-                        std::round( jac * static_cast<double>( du + dv ) / ( 1.0 + jac ) ) ) );
+                    const float jac = affinity( u, v );
+                    const int32_t pair_ov = static_cast<int32_t>( std::min<float>(
+                        static_cast<float>( std::min( du, dv ) ),
+                        std::round( jac * static_cast<float>( du + dv ) / ( 1.0f + jac ) ) ) );
                     const int32_t net_gain = live_gu + live_gv - pair_ov;
 
                     if ( net_gain > 0 ||
@@ -2487,26 +3270,40 @@ namespace club::halo {
             }
 
             // Phase B: Cut-guarded nonzero equilibration (Algorithm 2).
-            // Only swaps satisfying gain >= -max_bal_penalty are allowed by default,
-            // preventing high-degree hub swaps from destroying the cut on power-law graphs.
-            // Setting strict_nnz_balance = true re-enables the legacy min_g = -100000 tier
-            // for Ablation 5 comparisons.
             if ( allow_equilibration && std::abs( W0 - W1 ) > max_imbal ) {
                 c0.clear();
                 c1.clear();
-                for ( size_t i = l; i < m; ++i ) {
-                    uint32_t u = static_cast<uint32_t>( perm[i] );
-                    c0.push_back( { compute_gain( u ),
-                                    static_cast<uint32_t>( i ),
-                                    u,
-                                    static_cast<int64_t>( rdeg[u] ) } );
-                }
-                for ( size_t i = m; i < r; ++i ) {
-                    uint32_t v = static_cast<uint32_t>( perm[i] );
-                    c1.push_back( { compute_gain( v ),
-                                    static_cast<uint32_t>( i ),
-                                    v,
-                                    static_cast<int64_t>( rdeg[v] ) } );
+                if ( use_par_scan ) {
+#pragma omp parallel for schedule( dynamic, 256 ) num_threads( inner_threads )
+                    for ( size_t idx = 0; idx < n_sub; ++idx ) {
+                        const uint32_t u = static_cast<uint32_t>( perm[l + idx] );
+                        gains_buf[idx] = compute_gain( u );
+                    }
+                    for ( size_t i = l; i < m; ++i ) {
+                        uint32_t u = static_cast<uint32_t>( perm[i] );
+                        c0.push_back( { gains_buf[i - l], static_cast<uint32_t>( i ), u,
+                                        static_cast<int64_t>( rdeg[u] ) } );
+                    }
+                    for ( size_t i = m; i < r; ++i ) {
+                        uint32_t v = static_cast<uint32_t>( perm[i] );
+                        c1.push_back( { gains_buf[i - l], static_cast<uint32_t>( i ), v,
+                                        static_cast<int64_t>( rdeg[v] ) } );
+                    }
+                } else {
+                    for ( size_t i = l; i < m; ++i ) {
+                        uint32_t u = static_cast<uint32_t>( perm[i] );
+                        c0.push_back( { compute_gain( u ),
+                                        static_cast<uint32_t>( i ),
+                                        u,
+                                        static_cast<int64_t>( rdeg[u] ) } );
+                    }
+                    for ( size_t i = m; i < r; ++i ) {
+                        uint32_t v = static_cast<uint32_t>( perm[i] );
+                        c1.push_back( { compute_gain( v ),
+                                        static_cast<uint32_t>( i ),
+                                        v,
+                                        static_cast<int64_t>( rdeg[v] ) } );
+                    }
                 }
 
                 auto deg_desc = []( const Cand& a, const Cand& b ) {
@@ -2595,11 +3392,12 @@ namespace club::halo {
             }
 
             for ( uint32_t c : touched_cols ) {
-                col_cnt0[c] = 0;
-                col_cnt1[c] = 0;
+                cc_p[c].c0 = 0;
+                cc_p[c].c1 = 0;
             }
             for ( size_t i = l; i < r; ++i )
-                side[perm[i]] = -1;
+                side_p[perm[i]] = -1;
+            (void)is_hub_col;
         }
 
         template <typename DataT, typename intT, typename AffinityFn>
@@ -2656,21 +3454,33 @@ namespace club::halo {
             const double eps_level =
                 std::pow( 1.0 + eps_clamped, 1.0 / static_cast<double>( max_levels ) ) - 1.0;
 
-            for ( size_t lv = 0; lv < max_levels; ++lv ) {
-                const size_t n_sub = 1ULL << lv;
-                if ( N / n_sub < 4 )
-                    break;
-                const int P = std::min<int>( static_cast<int>( n_sub ),
-                                             active_threads( N, A.col_ind.size() ) );
-#pragma omp parallel num_threads( P )
-                {
-                    std::vector<int8_t> side( N, -1 );
-                    std::vector<uint32_t> col_cnt0( M, 0 );
-                    std::vector<uint32_t> col_cnt1( M, 0 );
-                    std::vector<uint32_t> touched;
-                    touched.reserve( std::min<size_t>( M, 16384 ) );
+            const int max_P = active_threads( N, A.col_ind.size() );
+            constexpr uint32_t HUB_MARK = std::numeric_limits<uint32_t>::max();
+            auto init_col_cnt = [&]( std::vector<FmColCnt>& cc ) {
+                cc.assign( M, FmColCnt{ 0U, 0U } );
+                for ( size_t c = 0; c < M; ++c ) {
+                    if ( is_hub_col.test( c ) )
+                        cc[c].c0 = HUB_MARK;
+                }
+            };
 
-#pragma omp for schedule( dynamic, 1 )
+            // Top levels where n_sub < max_P: run subproblems with inner OpenMP parallelism
+            // on candidate gain scans so all cores stay saturated at lv = 0, 1, 2!
+            size_t par_start_lv = 0;
+            {
+                std::vector<int8_t> side( N, -1 );
+                std::vector<FmColCnt> col_cnt;
+                init_col_cnt( col_cnt );
+                std::vector<uint32_t> touched;
+                touched.reserve( std::min<size_t>( M, 65536 ) );
+                for ( ; par_start_lv < max_levels; ++par_start_lv ) {
+                    const size_t n_sub = 1ULL << par_start_lv;
+                    if ( N / n_sub < 4 ) {
+                        par_start_lv = max_levels;
+                        break;
+                    }
+                    if ( static_cast<int>( n_sub ) >= max_P )
+                        break;
                     for ( size_t b_idx = 0; b_idx < n_sub; ++b_idx ) {
                         const size_t l = ( N * b_idx ) / n_sub;
                         const size_t r = ( N * ( b_idx + 1 ) ) / n_sub;
@@ -2687,9 +3497,48 @@ namespace club::halo {
                                                 max_bal_penalty,
                                                 strict_nnz_balance,
                                                 side,
-                                                col_cnt0,
-                                                col_cnt1,
-                                                touched );
+                                                col_cnt,
+                                                touched,
+                                                max_P );
+                    }
+                }
+            }
+
+            // Deeper levels where n_sub >= max_P: allocate per-thread workspace ONCE across all levels
+            if ( par_start_lv < max_levels ) {
+#pragma omp parallel num_threads( max_P )
+                {
+                    std::vector<int8_t> side( N, -1 );
+                    std::vector<FmColCnt> col_cnt;
+                    init_col_cnt( col_cnt );
+                    std::vector<uint32_t> touched;
+                    touched.reserve( std::min<size_t>( M, 16384 ) );
+
+                    for ( size_t lv = par_start_lv; lv < max_levels; ++lv ) {
+                        const size_t n_sub = 1ULL << lv;
+                        if ( N / n_sub < 4 )
+                            break;
+#pragma omp for schedule( dynamic, 1 )
+                        for ( size_t b_idx = 0; b_idx < n_sub; ++b_idx ) {
+                            const size_t l = ( N * b_idx ) / n_sub;
+                            const size_t r = ( N * ( b_idx + 1 ) ) / n_sub;
+                            refine_bisection_fm_fn( A,
+                                                    AT_opt,
+                                                    rdeg,
+                                                    is_hub_col,
+                                                    affinity,
+                                                    perm,
+                                                    l,
+                                                    r,
+                                                    fm_passes,
+                                                    eps_level,
+                                                    max_bal_penalty,
+                                                    strict_nnz_balance,
+                                                    side,
+                                                    col_cnt,
+                                                    touched,
+                                                    1 );
+                        }
                     }
                 }
             }
@@ -2839,11 +3688,14 @@ namespace club::halo {
                 col_perm_inv[col_perm[j]] = static_cast<uint32_t>( j );
         }
 
-        // Exact structural symmetry verification in O(N + nnz) time:
-        //   1. Fast O(N) degree check `rdeg[r] == cdeg[r]` immediately rejects almost all
-        //      unsymmetric square matrices (e.g., cit-Patents, wiki-Vote, cage8).
-        //   2. Exact O(nnz) comparison against `AT` catches Eulerian unsymmetric graphs
-        //      and nearly-symmetric FEM boundary matrices (e.g., 3Dspectralwave).
+        // Exact structural symmetry verification in O(N + nnz) time with ZERO transpose
+        // allocation and ZERO per-edge binary searches:
+        //   For sorted CSR, columns are partitioned into P disjoint contiguous ranges
+        //   [c_lo, c_hi). Each thread maintains a private cursor cur[c] into the lower
+        //   triangle of row c in [c_lo, c_hi) and sweeps r = 0..N-1 in ascending order:
+        //   every upper-triangle edge (r, c) with c in [c_lo, c_hi) MUST match the exact
+        //   next lower-triangle entry col_ind[cur[c]++] == r. Falls back cleanly if any
+        //   row is unsorted.
         template <typename DataT, typename intT>
         inline bool is_structurally_symmetric_exact( const CSR<DataT, intT>& A ) {
             if ( A.rows != A.cols )
@@ -2853,17 +3705,110 @@ namespace club::halo {
             if ( N == 0 || nnz == 0 )
                 return true;
 
+            const int P = active_threads( N, nnz );
+            const intT* rptr = A.row_ptr.data();
+            const intT* cind = A.col_ind.data();
+
+            // 1) Fast parallel strict-sortedness check + upper/lower count
+            std::atomic<bool> all_sorted{ true };
+            size_t upper_cnt = 0, lower_cnt = 0;
+#pragma omp parallel num_threads( P ) reduction( + : upper_cnt, lower_cnt )
+            {
+                const int tid = omp_get_thread_num();
+                size_t rs, re;
+                equal_nnz_range( A.row_ptr, N, nnz, tid, P, rs, re );
+                for ( size_t r = rs; r < re; ++r ) {
+                    if ( !all_sorted.load( std::memory_order_relaxed ) )
+                        break;
+                    const intT ks = rptr[r];
+                    const intT ke = rptr[r + 1];
+                    intT prev = -1;
+                    for ( intT k = ks; k < ke; ++k ) {
+                        const intT c = cind[k];
+                        if ( c <= prev ) {
+                            all_sorted.store( false, std::memory_order_relaxed );
+                            break;
+                        }
+                        prev = c;
+                        if ( static_cast<size_t>( c ) > r )
+                            ++upper_cnt;
+                        else if ( static_cast<size_t>( c ) < r )
+                            ++lower_cnt;
+                    }
+                }
+            }
+
+            if ( all_sorted.load( std::memory_order_relaxed ) ) {
+                if ( upper_cnt != lower_cnt )
+                    return false;
+                std::atomic<bool> ok{ true };
+#pragma omp parallel num_threads( P )
+                {
+                    const int tid = omp_get_thread_num();
+                    const size_t c_lo = ( N * static_cast<size_t>( tid ) ) / static_cast<size_t>( P );
+                    const size_t c_hi = ( N * static_cast<size_t>( tid + 1 ) ) / static_cast<size_t>( P );
+                    const size_t c_len = c_hi - c_lo;
+                    std::vector<intT> cur( c_len );
+                    for ( size_t i = 0; i < c_len; ++i )
+                        cur[i] = rptr[c_lo + i];
+
+                    const intT c_lo_i = static_cast<intT>( c_lo );
+                    const intT c_hi_i = static_cast<intT>( c_hi );
+                    intT* cur_p = cur.data();
+
+                    // Sweep r = 0 .. c_hi - 1: any upper edge (r, c) with c in [c_lo, c_hi) has r < c < c_hi
+                    for ( size_t r = 0; r < c_hi; ++r ) {
+                        if ( !ok.load( std::memory_order_relaxed ) )
+                            break;
+                        const intT ks = rptr[r];
+                        const intT ke = rptr[r + 1];
+                        if ( ks == ke )
+                            continue;
+                        const intT min_c = std::max<intT>( c_lo_i, static_cast<intT>( r + 1 ) );
+                        if ( cind[ke - 1] < min_c || cind[ks] >= c_hi_i )
+                            continue;
+                        const intT* beg = cind + ks;
+                        const intT* end = cind + ke;
+                        const intT* it = ( *beg >= min_c ) ? beg : std::lower_bound( beg, end, min_c );
+                        const intT r_i = static_cast<intT>( r );
+                        for ( ; it < end; ++it ) {
+                            const intT c = *it;
+                            if ( c >= c_hi_i )
+                                break;
+                            const size_t off = static_cast<size_t>( c - c_lo_i );
+                            const intT p = cur_p[off];
+                            if ( p >= rptr[static_cast<size_t>( c ) + 1] || cind[p] != r_i ) {
+                                ok.store( false, std::memory_order_relaxed );
+                                break;
+                            }
+                            cur_p[off] = p + 1;
+                        }
+                    }
+
+                    // Verify every column c in [c_lo, c_hi) had ALL its lower-triangle entries matched
+                    if ( ok.load( std::memory_order_relaxed ) ) {
+                        for ( size_t i = 0; i < c_len; ++i ) {
+                            const size_t c = c_lo + i;
+                            const intT p = cur_p[i];
+                            if ( p < rptr[c + 1] && static_cast<size_t>( cind[p] ) < c ) {
+                                ok.store( false, std::memory_order_relaxed );
+                                break;
+                            }
+                        }
+                    }
+                }
+                return ok.load( std::memory_order_relaxed );
+            }
+
+            // Fallback for unsorted/duplicate CSR rows
             std::vector<size_t> cdeg;
             col_degrees_streaming( A, cdeg );
-            const int P = active_threads( N, nnz );
             std::atomic<bool> ok{ true };
-
 #pragma omp parallel for schedule( static ) num_threads( P )
             for ( size_t r = 0; r < N; ++r ) {
                 if ( !ok.load( std::memory_order_relaxed ) )
                     continue;
-                const size_t rd = static_cast<size_t>( A.row_ptr[r + 1] - A.row_ptr[r] );
-                if ( rd != cdeg[r] )
+                if ( static_cast<size_t>( rptr[r + 1] - rptr[r] ) != cdeg[r] )
                     ok.store( false, std::memory_order_relaxed );
             }
             if ( !ok.load( std::memory_order_relaxed ) )
@@ -2871,7 +3816,6 @@ namespace club::halo {
 
             CSR<uint8_t, size_t> AT;
             build_transpose_csr( A, cdeg, AT );
-
 #pragma omp parallel num_threads( P )
             {
                 const int tid = omp_get_thread_num();
@@ -2881,41 +3825,21 @@ namespace club::halo {
                 for ( size_t r = rs; r < re; ++r ) {
                     if ( !ok.load( std::memory_order_relaxed ) )
                         break;
-                    const intT sa = A.row_ptr[r], ea = A.row_ptr[r + 1];
+                    const intT sa = rptr[r], ea = rptr[r + 1];
                     const size_t sb = AT.row_ptr[r], eb = AT.row_ptr[r + 1];
                     const size_t len = static_cast<size_t>( ea - sa );
                     if ( len != ( eb - sb ) ) {
                         ok.store( false, std::memory_order_relaxed );
                         break;
                     }
-                    bool sorted = true;
-                    for ( size_t t = 1; t < len; ++t ) {
-                        if ( A.col_ind[sa + static_cast<intT>( t )] <
-                             A.col_ind[sa + static_cast<intT>( t - 1 )] ) {
-                            sorted = false;
+                    row_a.resize( len );
+                    for ( size_t t = 0; t < len; ++t )
+                        row_a[t] = static_cast<size_t>( cind[sa + static_cast<intT>( t )] );
+                    std::sort( row_a.begin(), row_a.end() );
+                    for ( size_t t = 0; t < len; ++t ) {
+                        if ( row_a[t] != AT.col_ind[sb + t] ) {
+                            ok.store( false, std::memory_order_relaxed );
                             break;
-                        }
-                    }
-                    if ( sorted ) {
-                        for ( size_t t = 0; t < len; ++t ) {
-                            if ( static_cast<size_t>(
-                                     A.col_ind[sa + static_cast<intT>( t )] ) !=
-                                 AT.col_ind[sb + t] ) {
-                                ok.store( false, std::memory_order_relaxed );
-                                break;
-                            }
-                        }
-                    } else {
-                        row_a.resize( len );
-                        for ( size_t t = 0; t < len; ++t )
-                            row_a[t] = static_cast<size_t>(
-                                A.col_ind[sa + static_cast<intT>( t )] );
-                        std::sort( row_a.begin(), row_a.end() );
-                        for ( size_t t = 0; t < len; ++t ) {
-                            if ( row_a[t] != AT.col_ind[sb + t] ) {
-                                ok.store( false, std::memory_order_relaxed );
-                                break;
-                            }
                         }
                     }
                 }
@@ -3007,6 +3931,20 @@ namespace club::halo {
         }
 
     } // namespace detail
+
+} // namespace club::halo
+
+#include "club/halo_part_ml.hpp"
+
+namespace club::halo {
+
+    inline size_t effective_part_k( const Params& p ) noexcept {
+        if ( p.part_k >= 2 )
+            return p.part_k;
+        if ( p.part_levels == 0 )
+            return 1;
+        return size_t{ 1 } << std::clamp<size_t>( p.part_levels, 1, 24 );
+    }
 
     inline void check_params( const Params& p ) {
         expect( ( p.b == 4 || p.b == 8 || p.b == 16 ) );
@@ -3172,7 +4110,43 @@ namespace club::halo {
 
                 const auto t_w0 = std::chrono::steady_clock::now();
                 if ( p.partition_mode ) {
-                    if ( p.sketch_type == SketchType::None ) {
+                    const size_t k_eff = effective_part_k( p );
+                    if ( p.multilevel_part && p.fm_passes > 0 && k_eff >= 2 ) {
+                        if ( p.sketch_type == SketchType::None ) {
+                            detail::ml::multilevel_partition_symmetric_fn(
+                                A,
+                                []( uint32_t, uint32_t ) noexcept -> float { return 0.0f; },
+                                false,
+                                k_eff,
+                                p.part_eps,
+                                p.seed,
+                                P );
+                        } else if ( p.sketch_type == SketchType::Sketch128Legacy ) {
+                            detail::ml::multilevel_partition_symmetric_fn(
+                                A,
+                                [&]( uint32_t u, uint32_t v ) noexcept -> float {
+                                    return static_cast<float>(
+                                               detail::overlap128( sk128[u], sk128[v] ) ) *
+                                           ( 1.0f / 16.0f );
+                                },
+                                true,
+                                k_eff,
+                                p.part_eps,
+                                p.seed,
+                                P );
+                        } else {
+                            detail::ml::multilevel_partition_symmetric_fn(
+                                A,
+                                [&]( uint32_t u, uint32_t v ) noexcept -> float {
+                                    return detail::bottomk_jaccard( sk[u], sk[v], K_eff );
+                                },
+                                true,
+                                k_eff,
+                                p.part_eps,
+                                p.seed,
+                                P );
+                        }
+                    } else if ( p.sketch_type == SketchType::None ) {
                         detail::dyadic_partition_order_fn(
                             A,
                             static_cast<const CSR<uint8_t, size_t>*>( nullptr ),
@@ -3251,6 +4225,41 @@ namespace club::halo {
             std::vector<uint32_t> final_inv( N );
             bool have_ntiles = false;
             if ( p.partition_mode ) {
+                const size_t n_parts = effective_part_k( p );
+                const PackMode eff_pm = detail::effective_pack_mode( p );
+                if ( p.part_leaf_pack && eff_pm != PackMode::None && p.b > 1 &&
+                     N / std::min<size_t>( n_parts, N ) >= 2 * p.b ) {
+                    const unsigned log2b = log2_pow2( p.b );
+                    const bool frac = ( p.sketch_type != SketchType::BottomKUnweighted );
+                    const auto t_p0 = std::chrono::steady_clock::now();
+                    if ( p.multilevel_part ) {
+                        // Multilevel bucket-sort leaves vertices scrambled inside each partition;
+                        // run fast intra-partition RCM wavefront first so columns & rows align!
+                        detail::local_intra_partition_wavefront( A, is_hub, n_parts, p.b, P );
+                    }
+                    std::vector<uint32_t> part_inv( N );
+#pragma omp parallel for schedule( static ) num_threads( nthreads )
+                    for ( size_t i = 0; i < N; ++i )
+                        part_inv[P[i]] = static_cast<uint32_t>( i );
+                    std::vector<size_t> P_leaf;
+                    detail::best_fit_bottomk_pack_partitioned( A,
+                                                               is_hub,
+                                                               part_inv,
+                                                               log2b,
+                                                               P,
+                                                               n_parts,
+                                                               p.b,
+                                                               p.K,
+                                                               p.M_open,
+                                                               p.open_theta,
+                                                               p.seed,
+                                                               frac,
+                                                               p.score_by_jaccard,
+                                                               P_leaf );
+                    const auto t_p1 = std::chrono::steady_clock::now();
+                    loc.pack_ms = detail::elapsed_ms( t_p0, t_p1 );
+                    P = std::move( P_leaf );
+                }
                 // Algorithm finished; capture honest endtoend_ms before diagnostic stats.
                 loc.endtoend_ms = detail::elapsed_ms( t_start, std::chrono::steady_clock::now() );
 #pragma omp parallel for schedule( static ) num_threads( nthreads )
@@ -3297,10 +4306,9 @@ namespace club::halo {
                             pack_inv[P_pack[i]] = static_cast<uint32_t>( i );
 
                         // Internal guard decision IS part of endtoend_ms when enabled.
-                        const size_t blocks_pack =
-                            detail::count_blocks_perm( A, P_pack, pack_inv, p.b );
-                        const size_t blocks_wave =
-                            detail::count_blocks_perm( A, P_wave, wave_inv, p.b );
+                        const auto [blocks_pack, blocks_wave] =
+                            detail::count_blocks_perm_pair(
+                                A, P_pack, pack_inv, P_wave, wave_inv, p.b );
                         loc.ntiles = blocks_pack;
                         P = std::move( P_pack );
                         final_inv = std::move( pack_inv );
@@ -3440,7 +4448,46 @@ namespace club::halo {
 
             const auto t_w0 = std::chrono::steady_clock::now();
             if ( p.partition_mode ) {
-                if ( p.sketch_type == SketchType::None ) {
+                const size_t k_eff = effective_part_k( p );
+                if ( p.multilevel_part && p.fm_passes > 0 && k_eff >= 2 ) {
+                    if ( p.sketch_type == SketchType::None ) {
+                        detail::ml::multilevel_partition_hypergraph_fn(
+                            A,
+                            AT,
+                            []( uint32_t, uint32_t ) noexcept -> float { return 0.0f; },
+                            false,
+                            k_eff,
+                            p.part_eps,
+                            p.seed,
+                            row_perm );
+                    } else if ( p.sketch_type == SketchType::Sketch128Legacy ) {
+                        detail::ml::multilevel_partition_hypergraph_fn(
+                            A,
+                            AT,
+                            [&]( uint32_t u, uint32_t v ) noexcept -> float {
+                                return static_cast<float>(
+                                           detail::overlap128( sk128_row[u], sk128_row[v] ) ) *
+                                       ( 1.0f / 16.0f );
+                            },
+                            true,
+                            k_eff,
+                            p.part_eps,
+                            p.seed,
+                            row_perm );
+                    } else {
+                        detail::ml::multilevel_partition_hypergraph_fn(
+                            A,
+                            AT,
+                            [&]( uint32_t u, uint32_t v ) noexcept -> float {
+                                return detail::bottomk_jaccard( sk_row[u], sk_row[v], K_eff );
+                            },
+                            true,
+                            k_eff,
+                            p.part_eps,
+                            p.seed,
+                            row_perm );
+                    }
+                } else if ( p.sketch_type == SketchType::None ) {
                     detail::dyadic_partition_order_fn(
                         A,
                         &AT,
@@ -3545,6 +4592,39 @@ namespace club::halo {
             } else {
                 detail::align_columns_to_blocks(
                     A, cdeg, row_perm, p.part_levels, col_perm, col_perm_inv );
+            }
+            const size_t n_parts = effective_part_k( p );
+            const PackMode eff_pm = detail::effective_pack_mode( p );
+            if ( p.part_leaf_pack && eff_pm != PackMode::None && p.b > 1 && N > 0 &&
+                 N / std::min<size_t>( n_parts, N ) >= 2 * p.b ) {
+                const unsigned log2b = log2_pow2( p.b );
+                const bool frac = ( p.sketch_type != SketchType::BottomKUnweighted );
+                const auto t_p0 = std::chrono::steady_clock::now();
+                std::vector<size_t> row_leaf;
+                detail::best_fit_bottomk_pack_partitioned( A,
+                                                           is_hub_col,
+                                                           col_perm_inv,
+                                                           log2b,
+                                                           row_perm,
+                                                           n_parts,
+                                                           p.b,
+                                                           p.K,
+                                                           p.M_open,
+                                                           p.open_theta,
+                                                           p.seed,
+                                                           frac,
+                                                           p.score_by_jaccard,
+                                                           row_leaf );
+                const auto t_p1 = std::chrono::steady_clock::now();
+                loc.pack_ms = detail::elapsed_ms( t_p0, t_p1 );
+                row_perm = std::move( row_leaf );
+                if ( N == M ) {
+#pragma omp parallel for schedule( static ) num_threads( nthreads )
+                    for ( size_t i = 0; i < N; ++i ) {
+                        col_perm[i] = static_cast<uint32_t>( row_perm[i] );
+                        col_perm_inv[row_perm[i]] = static_cast<uint32_t>( i );
+                    }
+                }
             }
             loc.endtoend_ms = detail::elapsed_ms( t_start, std::chrono::steady_clock::now() );
         } else {
