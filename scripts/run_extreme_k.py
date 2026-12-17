@@ -41,6 +41,7 @@ import os
 import re
 import resource
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -51,10 +52,14 @@ ROOT = Path(__file__).resolve().parents[1]
 HALO_BENCH = ROOT / "build" / "halo_bench"
 KAHYPAR_DIR = ROOT / "include" / "external" / "Reordering-for-blocks" / "MtxPerm" / "KAHYPAR"
 KAHYPAR_BIN = KAHYPAR_DIR / "build" / "kahypar_perm"
-PATOH_BIN = (
+SPARSEBASE_BIN_DIR = (
     ROOT / "include" / "external" / "Reordering-for-blocks" / "MtxPerm"
-    / "SPARSEBASE" / "build" / "patoh_perm"
+    / "SPARSEBASE" / "build"
 )
+PATOH_BIN = SPARSEBASE_BIN_DIR / "patoh_perm"
+METIS_BIN = SPARSEBASE_BIN_DIR / "metis_part_perm"
+RCM_BIN = SPARSEBASE_BIN_DIR / "rcm_perm"
+RABBIT_BIN = SPARSEBASE_BIN_DIR / "rabbit_perm"
 
 DEFAULT_MATRICES = [
     "nd12k",
@@ -250,12 +255,75 @@ def run_isolated(
         return "TLE", 124, out, err, wall_ms
 
 
+def run_isolated_median(
+    cmd: list[str],
+    timeout_s: float,
+    reps: int = 1,
+    max_rep_sec: float = 120.0,
+    env: dict[str, str] | None = None,
+    mem_limit_gb: float | None = None,
+) -> tuple[str, int, dict[str, float], dict[str, float], float, float, int, str]:
+    """Run an external binary up to `reps` times and return median timers/RSS.
+
+    Returns (status, rc, med_timers, last_metrics, med_os_rss_mb, med_wall_ms, actual_reps, err_note).
+    If the first run fails or exceeds `max_rep_sec` (when > 0), stops after 1 run.
+    """
+    reps = max(1, reps)
+    status, rc, out, err, wall_ms = run_isolated(cmd, timeout_s, env=env, mem_limit_gb=mem_limit_gb)
+    timers, metrics, os_rss = parse_output(out, err)
+    if status != "OK":
+        err_note = err.strip().splitlines()[-1][:200] if err.strip() else status
+        return status, rc, timers, metrics, os_rss, wall_ms, 1, err_note
+
+    if reps == 1 or (max_rep_sec > 0 and (wall_ms / 1000.0) > max_rep_sec):
+        note = f"reps=1 (>{max_rep_sec:.0f}s)" if reps > 1 else ""
+        return status, rc, timers, metrics, os_rss, wall_ms, 1, note
+
+    all_timers: list[dict[str, float]] = [timers]
+    all_rss_bin: list[float] = [metrics.get("peak_rss_mb", os_rss)]
+    all_rss_os: list[float] = [os_rss]
+    all_wall: list[float] = [wall_ms]
+    last_metrics = metrics
+
+    for _ in range(1, reps):
+        st_i, rc_i, out_i, err_i, w_i = run_isolated(cmd, timeout_s, env=env, mem_limit_gb=mem_limit_gb)
+        if st_i != "OK":
+            err_note = err_i.strip().splitlines()[-1][:200] if err_i.strip() else st_i
+            return st_i, rc_i, {}, {}, 0.0, w_i, len(all_timers), err_note
+        tm_i, mt_i, rss_i = parse_output(out_i, err_i)
+        all_timers.append(tm_i)
+        all_rss_bin.append(mt_i.get("peak_rss_mb", rss_i))
+        all_rss_os.append(rss_i)
+        all_wall.append(w_i)
+        last_metrics = mt_i
+
+    med_timers: dict[str, float] = {}
+    all_keys = {k for td in all_timers for k in td.keys()}
+    for k in all_keys:
+        vals = [td[k] for td in all_timers if k in td]
+        if vals:
+            med_timers[k] = float(statistics.median(vals))
+    last_metrics = dict(last_metrics)
+    last_metrics["peak_rss_mb"] = float(statistics.median(all_rss_bin))
+    return (
+        "OK",
+        0,
+        med_timers,
+        last_metrics,
+        float(statistics.median(all_rss_os)),
+        float(statistics.median(all_wall)),
+        reps,
+        f"reps={reps}",
+    )
+
+
 def eval_perm_cpp(
     mtx_path: Path,
     perm_path: Path,
     b: int,
     eval_k: int,
     col_perm_path: Path | None = None,
+    part_path: Path | None = None,
     threads: int = 0,
 ) -> dict[str, float]:
     cmd = [
@@ -268,6 +336,8 @@ def eval_perm_cpp(
     ]
     if col_perm_path is not None and col_perm_path.is_file():
         cmd += ["--eval-col-perm", str(col_perm_path)]
+    if part_path is not None and part_path.is_file():
+        cmd += ["--eval-part", str(part_path)]
     if eval_k >= 2:
         cmd += ["--eval-k", str(eval_k)]
     if threads > 0:
@@ -371,6 +441,60 @@ def choose_fair_epsilon(rows: int, k: int, base_eps: float = 0.03, relaxed_eps: 
     if base_eps * avg_part < 1.0:
         return relaxed_eps
     return base_eps
+
+
+def strip_methods_from_csv(
+    csv_path: Path,
+    drop_methods: set[str],
+    only_experiments: set[str] | None = None,
+) -> int:
+    """Remove rows belonging to `drop_methods` (scoped to `only_experiments`) in-place."""
+    if not csv_path.is_file() or not drop_methods:
+        return 0
+    with csv_path.open("r", newline="") as f:
+        reader = csv.DictReader(f)
+        kept = []
+        removed = 0
+        for row in reader:
+            if row.get("method", "") in drop_methods and (
+                only_experiments is None or row.get("experiment", "") in only_experiments
+            ):
+                removed += 1
+            else:
+                kept.append(row)
+    with csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(kept)
+    return removed
+
+
+def strip_err_rows_from_csv(
+    csv_path: Path,
+    only_methods: set[str] | None = None,
+    only_experiments: set[str] | None = None,
+) -> int:
+    """Remove rows with status == 'ERR' (scoped to `only_methods` & `only_experiments`) in-place."""
+    if not csv_path.is_file():
+        return 0
+    with csv_path.open("r", newline="") as f:
+        reader = csv.DictReader(f)
+        kept = []
+        removed = 0
+        for row in reader:
+            if (
+                row.get("status", "") == "ERR"
+                and (only_methods is None or row.get("method", "") in only_methods)
+                and (only_experiments is None or row.get("experiment", "") in only_experiments)
+            ):
+                removed += 1
+            else:
+                kept.append(row)
+    with csv_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(kept)
+    return removed
 
 
 def load_completed_keys(csv_path: Path) -> set[tuple[str, ...]]:
@@ -515,7 +639,21 @@ def main() -> int:
     ap.add_argument("--b", type=int, default=8, help="Hardware block dimension H=W (default: 8)")
     ap.add_argument("--timeout", type=float, default=600.0, help="Per-run hard timeout in seconds")
     ap.add_argument("--mem-limit-gb", type=float, default=0.0, help="Optional RLIMIT_AS cap in GB (0 = off)")
-    ap.add_argument("--reps", type=int, default=1, help="Repetitions for halo_bench strong-scaling median")
+    ap.add_argument("--reps", type=int, default=3, help="Repetitions for halo_bench median timing (both extreme_k and strong_scaling)")
+    ap.add_argument("--ext-reps", type=int, default=1, help="Repetitions for external tools (Mt-KaHyPar / PaToH) median timing")
+    ap.add_argument(
+        "--ext-reps-max-sec",
+        type=float,
+        default=120.0,
+        help="Cap external tool repetitions to 1 if rep 1 exceeds this wall time in seconds (0 = no cap)",
+    )
+    ap.add_argument(
+        "--part-leaf-pack",
+        type=int,
+        default=1,
+        choices=[0, 1],
+        help="Enable intra-partition leaf packing in HALO-Part (default: 1)",
+    )
     ap.add_argument("--seed", type=int, default=42, help="RNG seed for partitioners and scrambling")
     ap.add_argument("--no-scramble", action="store_true", help="Disable deterministic pre-scrambling")
     ap.add_argument(
@@ -540,8 +678,29 @@ def main() -> int:
     )
     ap.add_argument(
         "--cache-dir",
-        default=str(ROOT / "results" / "scrambled_cache"),
-        help="Directory to cache deterministically scrambled .mtx files",
+        default="",
+        help=(
+            "Optional persistent directory to cache scrambled .mtx files. "
+            "Default is empty (ephemeral /tmp scratch, deleted immediately after each matrix "
+            "so zero home-directory quota is consumed)."
+        ),
+    )
+    ap.add_argument(
+        "--methods",
+        default="all",
+        help=(
+            "Comma-separated subset of methods to run, or 'all'. "
+            "Valid names: Original,HALO-Block,HALO-Part,RCM,Rabbit,METIS,"
+            "Mt-KaHyPar-HG,Mt-KaHyPar-HG-Default,Mt-KaHyPar-Graph,PaToH-Speed,PaToH-Quality"
+        ),
+    )
+    ap.add_argument(
+        "--replace-methods",
+        default="",
+        help=(
+            "With --resume, strip existing rows for these comma-separated methods from --out-csv "
+            "and re-run them (e.g. 'HALO-Block,HALO-Part' to refresh only HALO after an optimization)."
+        ),
     )
     ap.add_argument(
         "--out-csv",
@@ -549,13 +708,40 @@ def main() -> int:
         help="Output CSV path",
     )
     ap.add_argument("--resume", action="store_true", help="Skip keys already present in --out-csv")
+    ap.add_argument(
+        "--retry-err",
+        action="store_true",
+        help="With --resume, strip existing status=='ERR' rows (for enabled methods) and retry them",
+    )
     args = ap.parse_args()
 
-    for name, bin_path in [
-        ("halo_bench", HALO_BENCH),
-        ("kahypar_perm", KAHYPAR_BIN),
-        ("patoh_perm", PATOH_BIN),
-    ]:
+    all_methods = {
+        "Original", "HALO-Block", "HALO-Part",
+        "RCM", "Rabbit", "METIS",
+        "Mt-KaHyPar-HG", "Mt-KaHyPar-HG-Default", "Mt-KaHyPar-Graph",
+        "PaToH-Speed", "PaToH-Quality",
+    }
+    if args.methods.strip().lower() == "all":
+        enabled_methods = set(all_methods)
+    else:
+        enabled_methods = {m.strip() for m in args.methods.split(",") if m.strip()}
+        unknown = enabled_methods - all_methods
+        if unknown:
+            print(f"ERROR: unknown method(s) in --methods: {sorted(unknown)}", file=sys.stderr)
+            return 1
+
+    req_bins: list[tuple[str, Path]] = [("halo_bench", HALO_BENCH)]
+    if enabled_methods & {"Mt-KaHyPar-HG", "Mt-KaHyPar-HG-Default", "Mt-KaHyPar-Graph"}:
+        req_bins.append(("kahypar_perm", KAHYPAR_BIN))
+    if enabled_methods & {"PaToH-Speed", "PaToH-Quality"}:
+        req_bins.append(("patoh_perm", PATOH_BIN))
+    if "METIS" in enabled_methods:
+        req_bins.append(("metis_part_perm", METIS_BIN))
+    if "RCM" in enabled_methods:
+        req_bins.append(("rcm_perm", RCM_BIN))
+    if "Rabbit" in enabled_methods:
+        req_bins.append(("rabbit_perm", RABBIT_BIN))
+    for name, bin_path in req_bins:
         if not bin_path.is_file():
             print(f"ERROR: required binary missing: {name} at {bin_path}", file=sys.stderr)
             return 1
@@ -576,9 +762,26 @@ def main() -> int:
     mem_limit_gb = args.mem_limit_gb if args.mem_limit_gb > 0 else None
 
     matrix_roots = [Path(r) for r in args.matrix_roots]
-    cache_dir = Path(args.cache_dir)
+    ephemeral_cache = (not args.cache_dir.strip())
+    persistent_cache_dir = Path(args.cache_dir) if not ephemeral_cache else None
     out_csv = Path(args.out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    active_exps = {"extreme_k", "strong_scaling"} if args.experiment == "both" else {args.experiment}
+    if args.resume and args.replace_methods.strip() and out_csv.is_file():
+        drop_set = {m.strip() for m in args.replace_methods.split(",") if m.strip()}
+        removed = strip_methods_from_csv(out_csv, drop_set, only_experiments=active_exps)
+        print(
+            f"[resume] Stripped {removed} old row(s) for {sorted(drop_set)} in {sorted(active_exps)} from {out_csv}",
+            flush=True,
+        )
+
+    if args.resume and args.retry_err and out_csv.is_file():
+        removed_err = strip_err_rows_from_csv(out_csv, enabled_methods, only_experiments=active_exps)
+        print(
+            f"[resume] Stripped {removed_err} ERR row(s) for {sorted(enabled_methods)} in {sorted(active_exps)} from {out_csv}",
+            flush=True,
+        )
 
     completed = load_completed_keys(out_csv) if args.resume else set()
     write_header = (not out_csv.is_file()) or (not args.resume) or (out_csv.stat().st_size == 0)
@@ -607,135 +810,92 @@ def main() -> int:
             completed.add(key)
 
         def already_done(exp: str, mat: str, method: str, model: str, preset: str, threads: int, k: int) -> bool:
+            if method not in enabled_methods:
+                return True
             return (exp, mat, method, model, preset, str(threads), str(k)) in completed
 
         for spec in args.matrices:
             orig_path = resolve_matrix_path(spec, matrix_roots)
             mname = orig_path.stem
+            active_cache_dir = tmp_dir if ephemeral_cache else persistent_cache_dir
+            assert active_cache_dir is not None
             work_mtx, rows, cols, nnz = prepare_matrix(
-                orig_path, mname, scramble, args.seed, cache_dir
+                orig_path, mname, scramble, args.seed, active_cache_dir
             )
-            is_square = (rows == cols)
-            k_extreme = max(2, math.ceil(rows / args.b))
-            k_items = parse_k_list(args.k_list, rows, args.b)
-            print(
-                f"\n=== Matrix: {mname} ({rows:,} x {cols:,}, nnz={nnz:,}, "
-                f"mean_deg={nnz / max(1, rows):.2f}, k_extreme={k_extreme:,}) ===",
-                flush=True,
-            )
+            try:
+                is_square = (rows == cols)
+                k_extreme = max(2, math.ceil(rows / args.b))
+                k_items = parse_k_list(args.k_list, rows, args.b)
+                print(
+                    f"\n=== Matrix: {mname} ({rows:,} x {cols:,}, nnz={nnz:,}, "
+                    f"mean_deg={nnz / max(1, rows):.2f}, k_extreme={k_extreme:,}) ===",
+                    flush=True,
+                )
 
-            # ---- Baseline: Unreordered (scrambled) identity permutation ----
-            if args.experiment in ("extreme_k", "both"):
-                if not already_done("extreme_k", mname, "Original", "identity", "none", 1, k_extreme):
-                    id_perm = tmp_dir / f"{mname}_id.perm"
-                    with id_perm.open("w") as fp:
-                        fp.write(" ".join(str(i) for i in range(1, rows + 1)) + "\n")
-                    em = eval_perm_cpp(work_mtx, id_perm, args.b, eval_k=k_extreme, threads=max_threads)
-                    id_perm.unlink(missing_ok=True)
-                    row = make_base_row(
-                        "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                        "Original", "identity", "none", "none", 1, k_extreme, f"N/{args.b}", 0.0,
-                    )
-                    row["status"] = "OK"
-                    row["reorder_ms"] = 0.0
-                    row["total_inmem_ms"] = 0.0
-                    fill_eval_fields(row, em)
-                    emit(row)
-                    print(
-                        f"  [Original] delta_8x8={row['delta_hw']:.4f}, "
-                        f"ntiles={row['ntiles_bxb']:,}, psi={row['psi']:.3f}",
-                        flush=True,
-                    )
+                # ---- Baseline: Unreordered (scrambled) identity permutation ----
+                if args.experiment in ("extreme_k", "both"):
+                    if not already_done("extreme_k", mname, "Original", "identity", "none", 1, k_extreme):
+                        id_perm = tmp_dir / f"{mname}_id.perm"
+                        with id_perm.open("w") as fp:
+                            fp.write(" ".join(str(i) for i in range(1, rows + 1)) + "\n")
+                        em = eval_perm_cpp(work_mtx, id_perm, args.b, eval_k=k_extreme, threads=max_threads)
+                        id_perm.unlink(missing_ok=True)
+                        row = make_base_row(
+                            "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                            "Original", "identity", "none", "none", 1, k_extreme, f"N/{args.b}", 0.0,
+                        )
+                        row["status"] = "OK"
+                        row["reorder_ms"] = 0.0
+                        row["total_inmem_ms"] = 0.0
+                        fill_eval_fields(row, em)
+                        emit(row)
+                        print(
+                            f"  [Original] delta_8x8={row['delta_hw']:.4f}, "
+                            f"ntiles={row['ntiles_bxb']:,}, psi={row['psi']:.3f}",
+                            flush=True,
+                        )
 
-            # ==================================================================
-            # EXPERIMENT 1: EXTREME-k BREAKDOWN SWEEP
-            # ==================================================================
-            if args.experiment in ("extreme_k", "both"):
-                # 1a. HALO-Block (runs ONCE per thread count — independent of k, targets k_extreme = ceil(N/b))
-                for t in extreme_thread_modes:
-                    if already_done("extreme_k", mname, "HALO-Block", "bottomk_block", "K8_hub0.005", t, k_extreme):
-                        continue
-                    row = make_base_row(
-                        "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                        "HALO-Block", "bottomk_block", "K8_hub0.005", "tiles_bxb",
-                        t, k_extreme, f"N/{args.b}", 0.0,
-                    )
-                    perm_out = tmp_dir / f"{mname}_haloblock_t{t}.perm"
-                    cperm_out = tmp_dir / f"{mname}_haloblock_t{t}.cperm"
-                    cmd = [
-                        str(HALO_BENCH), str(work_mtx),
-                        "--mode", "block",
-                        "--b", str(args.b),
-                        "--K", "8",
-                        "--hub-frac", "0.005",
-                        "--precompress-tiles", "1",
-                        "--threads", str(t),
-                        "--eval-k", str(k_extreme),
-                        "--output-perm", str(perm_out),
-                    ]
-                    if not is_square:
-                        cmd += ["--output-col-perm", str(cperm_out)]
-                    status, rc, out, err, wall_ms = run_isolated(cmd, args.timeout, mem_limit_gb=mem_limit_gb)
-                    timers, metrics, os_rss = parse_output(out, err)
-                    row["status"] = status
-                    row["exit_code"] = rc
-                    row["wall_ms"] = round(wall_ms, 3)
-                    row["os_peak_rss_mb"] = round(os_rss, 3)
-                    if status == "OK":
-                        assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} HALO-Block!"
-                        row["load_ms"] = round(timers.get("loading", 0.0), 3)
-                        row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
-                        row["wave_ms"] = round(timers.get("wave", 0.0), 3)
-                        row["pack_ms"] = round(timers.get("pack", 0.0), 3)
-                        row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
-                        row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
-                        row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
-                        if timers.get("reordering", 0.0) > 0:
-                            row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                        fill_eval_fields(row, metrics)
-                    else:
-                        row["notes"] = err.strip().splitlines()[-1][:200] if err.strip() else status
-                    perm_out.unlink(missing_ok=True)
-                    cperm_out.unlink(missing_ok=True)
-                    emit(row)
-                    print(
-                        f"  [HALO-Block T={t:2d}] status={status} reorder={row['reorder_ms']}ms "
-                        f"rss={row['os_peak_rss_mb']}MB delta={row['delta_hw']} psi={row['psi']}",
-                        flush=True,
-                    )
-
-                # 1b. HALO-Part across dyadic k <= k_extreme
-                for t in extreme_thread_modes:
-                    for k, k_label in k_items:
-                        # HALO-Part natively produces dyadic k = 2^L; skip non-power-of-two extreme if already covered
-                        is_pow2 = (k & (k - 1)) == 0
-                        if not is_pow2 and k_label.startswith("N/"):
-                            continue
-                        if already_done("extreme_k", mname, "HALO-Part", "bottomk_part", "K8_eps0.05", t, k):
+                # ==================================================================
+                # EXPERIMENT 1: EXTREME-k BREAKDOWN SWEEP
+                # ==================================================================
+                if args.experiment in ("extreme_k", "both"):
+                    # 1a. HALO-Block (runs ONCE per thread count — independent of k, targets k_extreme = ceil(N/b))
+                    for t in extreme_thread_modes:
+                        if already_done("extreme_k", mname, "HALO-Block", "bottomk_block", "K8_hub0.005", t, k_extreme):
                             continue
                         row = make_base_row(
                             "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                            "HALO-Part", "bottomk_part", "K8_eps0.05", "cut_bal",
-                            t, k, k_label, 0.05,
+                            "HALO-Block", "bottomk_block", "K8_hub0.005", "tiles_bxb",
+                            t, k_extreme, f"N/{args.b}", 0.0,
                         )
+                        perm_out = tmp_dir / f"{mname}_haloblock_t{t}.perm"
+                        cperm_out = tmp_dir / f"{mname}_haloblock_t{t}.cperm"
                         cmd = [
                             str(HALO_BENCH), str(work_mtx),
-                            "--mode", "part",
+                            "--mode", "block",
                             "--b", str(args.b),
                             "--K", "8",
-                            "--nparts", str(k),
-                            "--part-eps", "0.05",
+                            "--hub-frac", "0.005",
+                            "--precompress-tiles", "1",
                             "--threads", str(t),
-                            "--eval-k", str(k),
+                            "--reps", str(args.reps),
+                            "--eval-k", str(k_extreme),
+                            "--output-perm", str(perm_out),
                         ]
-                        status, rc, out, err, wall_ms = run_isolated(cmd, args.timeout, mem_limit_gb=mem_limit_gb)
+                        if not is_square:
+                            cmd += ["--output-col-perm", str(cperm_out)]
+                        status, rc, out, err, wall_ms = run_isolated(
+                            cmd, args.timeout * max(1, args.reps), mem_limit_gb=mem_limit_gb
+                        )
                         timers, metrics, os_rss = parse_output(out, err)
+                        if status == "OK" and timers.get("reordering", 0.0) > args.timeout * 1000.0:
+                            status = "TLE"
                         row["status"] = status
                         row["exit_code"] = rc
                         row["wall_ms"] = round(wall_ms, 3)
                         row["os_peak_rss_mb"] = round(os_rss, 3)
                         if status == "OK":
-                            assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} HALO-Part!"
+                            assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} HALO-Block!"
                             row["load_ms"] = round(timers.get("loading", 0.0), 3)
                             row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
                             row["wave_ms"] = round(timers.get("wave", 0.0), 3)
@@ -745,34 +905,209 @@ def main() -> int:
                             row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
                             if timers.get("reordering", 0.0) > 0:
                                 row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                            row["notes"] = f"reps={args.reps}"
                             fill_eval_fields(row, metrics)
                         else:
                             row["notes"] = err.strip().splitlines()[-1][:200] if err.strip() else status
+                        perm_out.unlink(missing_ok=True)
+                        cperm_out.unlink(missing_ok=True)
                         emit(row)
                         print(
-                            f"  [HALO-Part  T={t:2d} k={k_label:>6s}] status={status} "
-                            f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
-                            f"delta={row['delta_hw']} km1={row['km1_cut']}",
+                            f"  [HALO-Block T={t:2d}] status={status} reorder={row['reorder_ms']}ms "
+                            f"rss={row['os_peak_rss_mb']}MB delta={row['delta_hw']} psi={row['psi']}",
                             flush=True,
                         )
 
-                # 1c. Mt-KaHyPar (Column-Net Hypergraph LARGE_K/KM1 + optional Graph LARGE_K/CUT)
-                kahypar_configs = [
-                    ("Mt-KaHyPar-HG", "hypergraph", "large_k", "km1"),
-                ]
-                if is_square and not args.skip_graph_kahypar:
-                    kahypar_configs.append(("Mt-KaHyPar-Graph", "graph", "large_k", "cut"))
-
-                for method, model, preset, obj in kahypar_configs:
+                    # 1b. HALO-Part across all k <= k_extreme (including k_extreme = ceil(N/b))
                     for t in extreme_thread_modes:
-                        failed_reason: str | None = None
                         for k, k_label in k_items:
-                            if already_done("extreme_k", mname, method, model, preset, t, k):
+                            if already_done("extreme_k", mname, "HALO-Part", "bottomk_part", "K8_eps0.05", t, k):
                                 continue
                             eps = choose_fair_epsilon(rows, k)
                             row = make_base_row(
                                 "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                                method, model, preset, obj, t, k, k_label, eps,
+                                "HALO-Part", "bottomk_part", "K8_eps0.05", "cut_bal",
+                                t, k, k_label, eps,
+                            )
+                            cmd = [
+                                str(HALO_BENCH), str(work_mtx),
+                                "--mode", "part",
+                                "--b", str(args.b),
+                                "--K", "8",
+                                "--nparts", str(k),
+                                "--part-eps", str(eps),
+                                "--part-leaf-pack", str(args.part_leaf_pack),
+                                "--threads", str(t),
+                                "--reps", str(args.reps),
+                                "--eval-k", str(k),
+                            ]
+                            status, rc, out, err, wall_ms = run_isolated(
+                                cmd, args.timeout * max(1, args.reps), mem_limit_gb=mem_limit_gb
+                            )
+                            timers, metrics, os_rss = parse_output(out, err)
+                            if status == "OK" and timers.get("reordering", 0.0) > args.timeout * 1000.0:
+                                status = "TLE"
+                            row["status"] = status
+                            row["exit_code"] = rc
+                            row["wall_ms"] = round(wall_ms, 3)
+                            row["os_peak_rss_mb"] = round(os_rss, 3)
+                            if status == "OK":
+                                assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} HALO-Part!"
+                                row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
+                                row["wave_ms"] = round(timers.get("wave", 0.0), 3)
+                                row["pack_ms"] = round(timers.get("pack", 0.0), 3)
+                                row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
+                                row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                if timers.get("reordering", 0.0) > 0:
+                                    row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                row["notes"] = f"reps={args.reps};leaf_pack={args.part_leaf_pack}"
+                                fill_eval_fields(row, metrics)
+                            else:
+                                row["notes"] = err.strip().splitlines()[-1][:200] if err.strip() else status
+                            emit(row)
+                            print(
+                                f"  [HALO-Part  T={t:2d} k={k_label:>6s}] status={status} "
+                                f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
+                                f"delta={row['delta_hw']} km1={row['km1_cut']}",
+                                flush=True,
+                            )
+
+                    # 1b-extra. Fast Reordering Baselines (RCM, Rabbit — 1T, square only, k-independent at k_extreme)
+                    if is_square:
+                        for method, bin_p, obj in [
+                            ("RCM", RCM_BIN, "bandwidth"),
+                            ("Rabbit", RABBIT_BIN, "modularity"),
+                        ]:
+                            if already_done("extreme_k", mname, method, "graph", "none", 1, k_extreme):
+                                continue
+                            row = make_base_row(
+                                "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                method, "graph", "none", obj, 1, k_extreme, f"N/{args.b}", 0.0,
+                            )
+                            perm_out = tmp_dir / f"{mname}_{method}.perm"
+                            cmd = [str(bin_p), str(work_mtx), str(perm_out)]
+                            status, rc, timers, metrics, os_rss, wall_ms, _areps, note = run_isolated_median(
+                                cmd,
+                                args.timeout,
+                                reps=args.ext_reps,
+                                max_rep_sec=args.ext_reps_max_sec,
+                                mem_limit_gb=mem_limit_gb,
+                            )
+                            row["status"] = status
+                            row["exit_code"] = rc
+                            row["wall_ms"] = round(wall_ms, 3)
+                            row["os_peak_rss_mb"] = round(os_rss, 3)
+                            if status == "OK" and perm_out.is_file():
+                                row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                row["total_inmem_ms"] = round(timers.get("reordering", 0.0), 3)
+                                row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                if timers.get("reordering", 0.0) > 0:
+                                    row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                row["notes"] = note
+                                em = eval_perm_cpp(work_mtx, perm_out, args.b, eval_k=k_extreme, threads=max_threads)
+                                fill_eval_fields(row, em)
+                            else:
+                                row["notes"] = note or status
+                            perm_out.unlink(missing_ok=True)
+                            emit(row)
+                            print(
+                                f"  [{method:<16s} T= 1] status={status} reorder={row['reorder_ms']}ms "
+                                f"rss={row['os_peak_rss_mb']}MB delta={row['delta_hw']} psi={row['psi']}",
+                                flush=True,
+                            )
+
+                    # 1c. Mt-KaHyPar (Column-Net Hypergraph LARGE_K/KM1, HG DEFAULT k<=1024, + optional Graph LARGE_K/CUT)
+                    kahypar_configs = [
+                        ("Mt-KaHyPar-HG", "hypergraph", "large_k", "km1", extreme_thread_modes, None),
+                        ("Mt-KaHyPar-HG-Default", "hypergraph", "default", "km1", [max_threads], 1024),
+                    ]
+                    if is_square and not args.skip_graph_kahypar:
+                        kahypar_configs.append(("Mt-KaHyPar-Graph", "graph", "large_k", "cut", extreme_thread_modes, None))
+
+                    for method, model, preset, obj, t_list, k_cap in kahypar_configs:
+                        for t in t_list:
+                            failed_reason: str | None = None
+                            for k, k_label in k_items:
+                                if k_cap is not None and k > k_cap:
+                                    continue
+                                if already_done("extreme_k", mname, method, model, preset, t, k):
+                                    continue
+                                eps = choose_fair_epsilon(rows, k)
+                                row = make_base_row(
+                                    "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                    method, model, preset, obj, t, k, k_label, eps,
+                                )
+                                if skip_after_fail and failed_reason is not None:
+                                    row["status"] = f"SKIP_{failed_reason}"
+                                    row["notes"] = f"Skipped after prior {failed_reason} at smaller k"
+                                    emit(row)
+                                    continue
+
+                                perm_out = tmp_dir / f"{mname}_{method}_t{t}_k{k}.perm"
+                                part_out = tmp_dir / f"{mname}_{method}_t{t}_k{k}.part"
+                                cmd = [
+                                    str(KAHYPAR_BIN), str(work_mtx), str(perm_out),
+                                    "--output-part", str(part_out),
+                                    "--model", model,
+                                    "--preset", preset,
+                                    "--objective", obj,
+                                    "--nparts", str(k),
+                                    "--epsilon", str(eps),
+                                    "--threads", str(t),
+                                    "--seed", str(args.seed),
+                                ]
+                                status, rc, timers, metrics, os_rss, wall_ms, _areps, note = run_isolated_median(
+                                    cmd,
+                                    args.timeout,
+                                    reps=args.ext_reps,
+                                    max_rep_sec=args.ext_reps_max_sec,
+                                    env=kahypar_env,
+                                    mem_limit_gb=mem_limit_gb,
+                                )
+                                row["status"] = status
+                                row["exit_code"] = rc
+                                row["wall_ms"] = round(wall_ms, 3)
+                                row["os_peak_rss_mb"] = round(os_rss, 3)
+                                if status == "OK" and perm_out.is_file():
+                                    assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} {method}!"
+                                    row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                    row["hg_build_ms"] = round(timers.get("hg_build", 0.0), 3)
+                                    row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                    row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
+                                    row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                    if timers.get("reordering", 0.0) > 0:
+                                        row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                    row["notes"] = f"{note};eval=part".lstrip(";") if part_out.is_file() else note
+                                    em = eval_perm_cpp(
+                                        work_mtx, perm_out, args.b, eval_k=k, part_path=part_out, threads=max_threads
+                                    )
+                                    fill_eval_fields(row, em)
+                                else:
+                                    if status in ("TLE", "OOM"):
+                                        failed_reason = status
+                                    row["notes"] = note or status
+                                perm_out.unlink(missing_ok=True)
+                                part_out.unlink(missing_ok=True)
+                                emit(row)
+                                print(
+                                    f"  [{method:<21s} T={t:2d} k={k_label:>6s} eps={eps}] status={status} "
+                                    f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
+                                    f"delta={row['delta_hw']} km1={row['km1_cut']}",
+                                    flush=True,
+                                )
+
+                    # 1d. METIS k-way graph partitioner (1T, square only)
+                    if is_square:
+                        failed_reason = None
+                        for k, k_label in k_items:
+                            if already_done("extreme_k", mname, "METIS", "graph", "kway", 1, k):
+                                continue
+                            row = make_base_row(
+                                "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                "METIS", "graph", "kway", "cut", 1, k, k_label, 0.03,
                             )
                             if skip_after_fail and failed_reason is not None:
                                 row["status"] = f"SKIP_{failed_reason}"
@@ -780,21 +1115,90 @@ def main() -> int:
                                 emit(row)
                                 continue
 
-                            perm_out = tmp_dir / f"{mname}_{method}_t{t}_k{k}.perm"
+                            perm_out = tmp_dir / f"{mname}_METIS_k{k}.perm"
+                            part_out = tmp_dir / f"{mname}_METIS_k{k}.part"
                             cmd = [
-                                str(KAHYPAR_BIN), str(work_mtx), str(perm_out),
-                                "--model", model,
-                                "--preset", preset,
-                                "--objective", obj,
+                                str(METIS_BIN), str(work_mtx), str(perm_out),
                                 "--nparts", str(k),
+                                "--objtype", "cut",
+                                "--output-part", str(part_out),
+                            ]
+                            status, rc, timers, metrics, os_rss, wall_ms, _areps, note = run_isolated_median(
+                                cmd,
+                                args.timeout,
+                                reps=args.ext_reps,
+                                max_rep_sec=args.ext_reps_max_sec,
+                                mem_limit_gb=mem_limit_gb,
+                            )
+                            row["status"] = status
+                            row["exit_code"] = rc
+                            row["wall_ms"] = round(wall_ms, 3)
+                            row["os_peak_rss_mb"] = round(os_rss, 3)
+                            if status == "OK" and perm_out.is_file():
+                                row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                row["total_inmem_ms"] = round(timers.get("reordering", 0.0), 3)
+                                row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                if timers.get("reordering", 0.0) > 0:
+                                    row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                row["notes"] = f"{note};eval=part".lstrip(";") if part_out.is_file() else note
+                                em = eval_perm_cpp(
+                                    work_mtx, perm_out, args.b, eval_k=k, part_path=part_out, threads=max_threads
+                                )
+                                fill_eval_fields(row, em)
+                            else:
+                                if status in ("TLE", "OOM"):
+                                    failed_reason = status
+                                row["notes"] = note or status
+                            perm_out.unlink(missing_ok=True)
+                            part_out.unlink(missing_ok=True)
+                            emit(row)
+                            print(
+                                f"  [METIS                 T= 1 k={k_label:>6s}] status={status} "
+                                f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
+                                f"delta={row['delta_hw']} km1={row['km1_cut']}",
+                                flush=True,
+                            )
+
+                    # 1e. PaToH (SPEED & QUALITY, single-threaded direct C API column-net hypergraph)
+                    patoh_presets = [("PaToH-Speed", "speed")]
+                    if not args.skip_patoh_quality:
+                        patoh_presets.append(("PaToH-Quality", "quality"))
+
+                    for method, preset in patoh_presets:
+                        failed_reason = None
+                        for k, k_label in k_items:
+                            if already_done("extreme_k", mname, method, "hypergraph", preset, 1, k):
+                                continue
+                            eps = choose_fair_epsilon(rows, k)
+                            row = make_base_row(
+                                "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                method, "hypergraph", preset, "connectivity", 1, k, k_label, eps,
+                            )
+                            if skip_after_fail and failed_reason is not None:
+                                row["status"] = f"SKIP_{failed_reason}"
+                                row["notes"] = f"Skipped after prior {failed_reason} at smaller k"
+                                emit(row)
+                                continue
+
+                            perm_out = tmp_dir / f"{mname}_{method}_k{k}.perm"
+                            part_out = tmp_dir / f"{mname}_{method}_k{k}.part"
+                            cmd = [
+                                str(PATOH_BIN), str(work_mtx), str(perm_out),
+                                "--output-part", str(part_out),
+                                "--nparts", str(k),
+                                "--objective", "connectivity",
+                                "--preset", preset,
                                 "--epsilon", str(eps),
-                                "--threads", str(t),
                                 "--seed", str(args.seed),
                             ]
-                            status, rc, out, err, wall_ms = run_isolated(
-                                cmd, args.timeout, env=kahypar_env, mem_limit_gb=mem_limit_gb
+                            status, rc, timers, metrics, os_rss, wall_ms, _areps, note = run_isolated_median(
+                                cmd,
+                                args.timeout,
+                                reps=args.ext_reps,
+                                max_rep_sec=args.ext_reps_max_sec,
+                                mem_limit_gb=mem_limit_gb,
                             )
-                            timers, metrics, os_rss = parse_output(out, err)
                             row["status"] = status
                             row["exit_code"] = rc
                             row["wall_ms"] = round(wall_ms, 3)
@@ -808,214 +1212,182 @@ def main() -> int:
                                 row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
                                 if timers.get("reordering", 0.0) > 0:
                                     row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                                em = eval_perm_cpp(work_mtx, perm_out, args.b, eval_k=k, threads=max_threads)
+                                row["notes"] = f"{note};eval=part".lstrip(";") if part_out.is_file() else note
+                                em = eval_perm_cpp(
+                                    work_mtx, perm_out, args.b, eval_k=k, part_path=part_out, threads=max_threads
+                                )
                                 fill_eval_fields(row, em)
                             else:
                                 if status in ("TLE", "OOM"):
                                     failed_reason = status
-                                row["notes"] = err.strip().splitlines()[-1][:200] if err.strip() else status
+                                row["notes"] = note or status
                             perm_out.unlink(missing_ok=True)
+                            part_out.unlink(missing_ok=True)
                             emit(row)
                             print(
-                                f"  [{method:<16s} T={t:2d} k={k_label:>6s} eps={eps}] status={status} "
+                                f"  [{method:<16s} T= 1 k={k_label:>6s} eps={eps}] status={status} "
                                 f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
                                 f"delta={row['delta_hw']} km1={row['km1_cut']}",
                                 flush=True,
                             )
 
-                # 1d. PaToH (SPEED & QUALITY, single-threaded direct C API column-net hypergraph)
-                patoh_presets = [("PaToH-Speed", "speed")]
-                if not args.skip_patoh_quality:
-                    patoh_presets.append(("PaToH-Quality", "quality"))
-
-                for method, preset in patoh_presets:
-                    failed_reason = None
-                    for k, k_label in k_items:
-                        if already_done("extreme_k", mname, method, "hypergraph", preset, 1, k):
+                # ==================================================================
+                # EXPERIMENT 2: THREAD STRONG SCALING
+                # ==================================================================
+                if args.experiment in ("strong_scaling", "both"):
+                    strong_ks = [
+                        int(x.strip()) for x in args.strong_k_list.split(",")
+                        if x.strip() and 2 <= int(x.strip()) <= k_extreme
+                    ]
+                    # 2a. HALO-Block strong scaling
+                    for t in thread_sweep:
+                        if already_done("strong_scaling", mname, "HALO-Block", "bottomk_block", "K8_hub0.005", t, k_extreme):
                             continue
-                        eps = choose_fair_epsilon(rows, k)
                         row = make_base_row(
-                            "extreme_k", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                            method, "hypergraph", preset, "connectivity", 1, k, k_label, eps,
+                            "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                            "HALO-Block", "bottomk_block", "K8_hub0.005", "tiles_bxb",
+                            t, k_extreme, f"N/{args.b}", 0.0,
                         )
-                        if skip_after_fail and failed_reason is not None:
-                            row["status"] = f"SKIP_{failed_reason}"
-                            row["notes"] = f"Skipped after prior {failed_reason} at smaller k"
-                            emit(row)
-                            continue
-
-                        perm_out = tmp_dir / f"{mname}_{method}_k{k}.perm"
                         cmd = [
-                            str(PATOH_BIN), str(work_mtx), str(perm_out),
-                            "--nparts", str(k),
-                            "--objective", "connectivity",
-                            "--preset", preset,
-                            "--epsilon", str(eps),
-                            "--seed", str(args.seed),
+                            str(HALO_BENCH), str(work_mtx),
+                            "--mode", "block",
+                            "--b", str(args.b),
+                            "--K", "8",
+                            "--hub-frac", "0.005",
+                            "--precompress-tiles", "1",
+                            "--threads", str(t),
+                            "--reps", str(args.reps),
                         ]
                         status, rc, out, err, wall_ms = run_isolated(
-                            cmd, args.timeout, mem_limit_gb=mem_limit_gb
+                            cmd, args.timeout * max(1, args.reps), mem_limit_gb=mem_limit_gb
                         )
                         timers, metrics, os_rss = parse_output(out, err)
+                        if status == "OK" and timers.get("reordering", 0.0) > args.timeout * 1000.0:
+                            status = "TLE"
                         row["status"] = status
                         row["exit_code"] = rc
                         row["wall_ms"] = round(wall_ms, 3)
                         row["os_peak_rss_mb"] = round(os_rss, 3)
-                        if status == "OK" and perm_out.is_file():
-                            assert int(metrics.get("nnz", -1)) == nnz, f"NNZ mismatch on {mname} {method}!"
+                        if status == "OK":
                             row["load_ms"] = round(timers.get("loading", 0.0), 3)
-                            row["hg_build_ms"] = round(timers.get("hg_build", 0.0), 3)
+                            row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
+                            row["wave_ms"] = round(timers.get("wave", 0.0), 3)
+                            row["pack_ms"] = round(timers.get("pack", 0.0), 3)
                             row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
                             row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
                             row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
                             if timers.get("reordering", 0.0) > 0:
                                 row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                            em = eval_perm_cpp(work_mtx, perm_out, args.b, eval_k=k, threads=max_threads)
-                            fill_eval_fields(row, em)
-                        else:
-                            if status in ("TLE", "OOM"):
-                                failed_reason = status
-                            row["notes"] = err.strip().splitlines()[-1][:200] if err.strip() else status
-                        perm_out.unlink(missing_ok=True)
+                            fill_eval_fields(row, metrics)
                         emit(row)
                         print(
-                            f"  [{method:<16s} T= 1 k={k_label:>6s} eps={eps}] status={status} "
-                            f"reorder={row['reorder_ms']}ms rss={row['os_peak_rss_mb']}MB "
-                            f"delta={row['delta_hw']} km1={row['km1_cut']}",
+                            f"  [Strong HALO-Block T={t:2d}] reorder={row['reorder_ms']}ms "
+                            f"(sketch={row['sketch_ms']} wave={row['wave_ms']} pack={row['pack_ms']}) "
+                            f"tput={row['throughput_mnnz_s']} Mnnz/s",
                             flush=True,
                         )
 
-            # ==================================================================
-            # EXPERIMENT 2: THREAD STRONG SCALING
-            # ==================================================================
-            if args.experiment in ("strong_scaling", "both"):
-                strong_ks = [
-                    int(x.strip()) for x in args.strong_k_list.split(",")
-                    if x.strip() and 2 <= int(x.strip()) <= k_extreme
-                ]
-                # 2a. HALO-Block strong scaling
-                for t in thread_sweep:
-                    if already_done("strong_scaling", mname, "HALO-Block", "bottomk_block", "K8_hub0.005", t, k_extreme):
-                        continue
-                    row = make_base_row(
-                        "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                        "HALO-Block", "bottomk_block", "K8_hub0.005", "tiles_bxb",
-                        t, k_extreme, f"N/{args.b}", 0.0,
-                    )
-                    cmd = [
-                        str(HALO_BENCH), str(work_mtx),
-                        "--mode", "block",
-                        "--b", str(args.b),
-                        "--K", "8",
-                        "--hub-frac", "0.005",
-                        "--precompress-tiles", "1",
-                        "--threads", str(t),
-                        "--reps", str(args.reps),
-                    ]
-                    status, rc, out, err, wall_ms = run_isolated(cmd, args.timeout, mem_limit_gb=mem_limit_gb)
-                    timers, metrics, os_rss = parse_output(out, err)
-                    row["status"] = status
-                    row["exit_code"] = rc
-                    row["wall_ms"] = round(wall_ms, 3)
-                    row["os_peak_rss_mb"] = round(os_rss, 3)
-                    if status == "OK":
-                        row["load_ms"] = round(timers.get("loading", 0.0), 3)
-                        row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
-                        row["wave_ms"] = round(timers.get("wave", 0.0), 3)
-                        row["pack_ms"] = round(timers.get("pack", 0.0), 3)
-                        row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
-                        row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
-                        row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
-                        if timers.get("reordering", 0.0) > 0:
-                            row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                        fill_eval_fields(row, metrics)
-                    emit(row)
-                    print(
-                        f"  [Strong HALO-Block T={t:2d}] reorder={row['reorder_ms']}ms "
-                        f"(sketch={row['sketch_ms']} wave={row['wave_ms']} pack={row['pack_ms']}) "
-                        f"tput={row['throughput_mnnz_s']} Mnnz/s",
-                        flush=True,
-                    )
+                    # 2b. HALO-Part & Mt-KaHyPar-HG strong scaling at strong_ks
+                    for k in strong_ks:
+                        eps = choose_fair_epsilon(rows, k)
+                        for t in thread_sweep:
+                            # HALO-Part
+                            if not already_done("strong_scaling", mname, "HALO-Part", "bottomk_part", "K8_eps0.05", t, k):
+                                row = make_base_row(
+                                    "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                    "HALO-Part", "bottomk_part", "K8_eps0.05", "cut_bal",
+                                    t, k, str(k), eps,
+                                )
+                                cmd = [
+                                    str(HALO_BENCH), str(work_mtx),
+                                    "--mode", "part",
+                                    "--b", str(args.b),
+                                    "--K", "8",
+                                    "--nparts", str(k),
+                                    "--part-eps", str(eps),
+                                    "--part-leaf-pack", str(args.part_leaf_pack),
+                                    "--threads", str(t),
+                                    "--reps", str(args.reps),
+                                    "--eval-k", str(k),
+                                ]
+                                status, rc, out, err, wall_ms = run_isolated(
+                                    cmd, args.timeout * max(1, args.reps), mem_limit_gb=mem_limit_gb
+                                )
+                                timers, metrics, os_rss = parse_output(out, err)
+                                if status == "OK" and timers.get("reordering", 0.0) > args.timeout * 1000.0:
+                                    status = "TLE"
+                                row["status"] = status
+                                row["exit_code"] = rc
+                                row["wall_ms"] = round(wall_ms, 3)
+                                row["os_peak_rss_mb"] = round(os_rss, 3)
+                                if status == "OK":
+                                    row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                    row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
+                                    row["wave_ms"] = round(timers.get("wave", 0.0), 3)
+                                    row["pack_ms"] = round(timers.get("pack", 0.0), 3)
+                                    row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                    row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
+                                    row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                    if timers.get("reordering", 0.0) > 0:
+                                        row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                    row["notes"] = f"reps={args.reps};leaf_pack={args.part_leaf_pack}"
+                                    fill_eval_fields(row, metrics)
+                                emit(row)
 
-                # 2b. HALO-Part & Mt-KaHyPar-HG strong scaling at strong_ks
-                for k in strong_ks:
-                    eps = choose_fair_epsilon(rows, k)
-                    for t in thread_sweep:
-                        # HALO-Part
-                        if not already_done("strong_scaling", mname, "HALO-Part", "bottomk_part", "K8_eps0.05", t, k):
-                            row = make_base_row(
-                                "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                                "HALO-Part", "bottomk_part", "K8_eps0.05", "cut_bal",
-                                t, k, str(k), 0.05,
-                            )
-                            cmd = [
-                                str(HALO_BENCH), str(work_mtx),
-                                "--mode", "part",
-                                "--b", str(args.b),
-                                "--K", "8",
-                                "--nparts", str(k),
-                                "--part-eps", "0.05",
-                                "--threads", str(t),
-                                "--reps", str(args.reps),
-                                "--eval-k", str(k),
-                            ]
-                            status, rc, out, err, wall_ms = run_isolated(cmd, args.timeout, mem_limit_gb=mem_limit_gb)
-                            timers, metrics, os_rss = parse_output(out, err)
-                            row["status"] = status
-                            row["exit_code"] = rc
-                            row["wall_ms"] = round(wall_ms, 3)
-                            row["os_peak_rss_mb"] = round(os_rss, 3)
-                            if status == "OK":
-                                row["load_ms"] = round(timers.get("loading", 0.0), 3)
-                                row["sketch_ms"] = round(timers.get("sketch", 0.0), 3)
-                                row["wave_ms"] = round(timers.get("wave", 0.0), 3)
-                                row["pack_ms"] = round(timers.get("pack", 0.0), 3)
-                                row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
-                                row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
-                                row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
-                                if timers.get("reordering", 0.0) > 0:
-                                    row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                                fill_eval_fields(row, metrics)
-                            emit(row)
+                            # Mt-KaHyPar-HG
+                            if not already_done("strong_scaling", mname, "Mt-KaHyPar-HG", "hypergraph", "large_k", t, k):
+                                row = make_base_row(
+                                    "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
+                                    "Mt-KaHyPar-HG", "hypergraph", "large_k", "km1",
+                                    t, k, str(k), eps,
+                                )
+                                perm_out = tmp_dir / f"{mname}_strong_mkh_t{t}_k{k}.perm"
+                                part_out = tmp_dir / f"{mname}_strong_mkh_t{t}_k{k}.part"
+                                cmd = [
+                                    str(KAHYPAR_BIN), str(work_mtx), str(perm_out),
+                                    "--output-part", str(part_out),
+                                    "--model", "hypergraph",
+                                    "--preset", "large_k",
+                                    "--objective", "km1",
+                                    "--nparts", str(k),
+                                    "--epsilon", str(eps),
+                                    "--threads", str(t),
+                                    "--seed", str(args.seed),
+                                ]
+                                status, rc, timers, metrics, os_rss, wall_ms, _areps, note = run_isolated_median(
+                                    cmd,
+                                    args.timeout,
+                                    reps=args.ext_reps,
+                                    max_rep_sec=args.ext_reps_max_sec,
+                                    env=kahypar_env,
+                                    mem_limit_gb=mem_limit_gb,
+                                )
+                                row["status"] = status
+                                row["exit_code"] = rc
+                                row["wall_ms"] = round(wall_ms, 3)
+                                row["os_peak_rss_mb"] = round(os_rss, 3)
+                                if status == "OK" and perm_out.is_file():
+                                    row["load_ms"] = round(timers.get("loading", 0.0), 3)
+                                    row["hg_build_ms"] = round(timers.get("hg_build", 0.0), 3)
+                                    row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
+                                    row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
+                                    row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
+                                    if timers.get("reordering", 0.0) > 0:
+                                        row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
+                                    row["notes"] = f"{note};eval=part".lstrip(";") if part_out.is_file() else note
+                                    em = eval_perm_cpp(
+                                        work_mtx, perm_out, args.b, eval_k=k, part_path=part_out, threads=max_threads
+                                    )
+                                    fill_eval_fields(row, em)
+                                perm_out.unlink(missing_ok=True)
+                                part_out.unlink(missing_ok=True)
+                                emit(row)
+            finally:
+                if ephemeral_cache and work_mtx != orig_path:
+                    work_mtx.unlink(missing_ok=True)
+                    work_mtx.with_suffix('.meta').unlink(missing_ok=True)
+                    print(f'[clean] Deleted ephemeral {work_mtx}', flush=True)
 
-                        # Mt-KaHyPar-HG
-                        if not already_done("strong_scaling", mname, "Mt-KaHyPar-HG", "hypergraph", "large_k", t, k):
-                            row = make_base_row(
-                                "strong_scaling", mname, scramble, args.seed, rows, cols, nnz, args.b,
-                                "Mt-KaHyPar-HG", "hypergraph", "large_k", "km1",
-                                t, k, str(k), eps,
-                            )
-                            perm_out = tmp_dir / f"{mname}_strong_mkh_t{t}_k{k}.perm"
-                            cmd = [
-                                str(KAHYPAR_BIN), str(work_mtx), str(perm_out),
-                                "--model", "hypergraph",
-                                "--preset", "large_k",
-                                "--objective", "km1",
-                                "--nparts", str(k),
-                                "--epsilon", str(eps),
-                                "--threads", str(t),
-                                "--seed", str(args.seed),
-                            ]
-                            status, rc, out, err, wall_ms = run_isolated(
-                                cmd, args.timeout, env=kahypar_env, mem_limit_gb=mem_limit_gb
-                            )
-                            timers, metrics, os_rss = parse_output(out, err)
-                            row["status"] = status
-                            row["exit_code"] = rc
-                            row["wall_ms"] = round(wall_ms, 3)
-                            row["os_peak_rss_mb"] = round(os_rss, 3)
-                            if status == "OK" and perm_out.is_file():
-                                row["load_ms"] = round(timers.get("loading", 0.0), 3)
-                                row["hg_build_ms"] = round(timers.get("hg_build", 0.0), 3)
-                                row["reorder_ms"] = round(timers.get("reordering", 0.0), 3)
-                                row["total_inmem_ms"] = round(timers.get("total_inmem", 0.0), 3)
-                                row["peak_rss_mb"] = round(metrics.get("peak_rss_mb", os_rss), 3)
-                                if timers.get("reordering", 0.0) > 0:
-                                    row["throughput_mnnz_s"] = round((nnz / 1e6) / (timers["reordering"] / 1000.0), 4)
-                                em = eval_perm_cpp(work_mtx, perm_out, args.b, eval_k=k, threads=max_threads)
-                                fill_eval_fields(row, em)
-                            perm_out.unlink(missing_ok=True)
-                            emit(row)
 
     print(f"\nDone! Results written to {out_csv}", flush=True)
     return 0

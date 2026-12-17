@@ -30,13 +30,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Tufte / publication muted palette (consistent with Reordering-for-blocks/scripts/plot_utils.py)
-C_HALO = "#1f4e79"       # deep slate blue — HALO achieved density
-C_CEIL = "#2e7d5b"       # muted forest teal — column-tile ceiling B_min(T_C)
-C_UTOP = "#666666"       # neutral charcoal — utopian bound B_utopian
-C_ORIG = "#8c8c8c"       # soft warm grey — unreordered matrix
-C_INFEAS = "#d9dee3"     # ultra-light cool grey — infeasible region above delta_max
-C_GAP = "#a8c5b8"        # soft sage — recoverable row-packing gap
+# Tufte / publication muted palette (unified with plot_gnn_ogb.py)
+C_HALO = "#1b4965"       # deep slate blue — HALO achieved density
+C_CEIL = "#0f766e"       # muted teal — column-tile ceiling B_min(T_C)
+C_UTOP = "#475569"       # neutral charcoal — utopian bound B_utopian
+C_ORIG = "#64748b"       # cool slate grey — unreordered matrix
+C_INFEAS = "#e2e8f0"     # ultra-light cool grey — infeasible region above delta_max
+C_GAP = "#9db7c8"        # soft slate-blue — recoverable row-packing gap
 
 
 def configure_tufte_rc() -> None:
@@ -44,53 +44,54 @@ def configure_tufte_rc() -> None:
         "font.family": "serif",
         "font.serif": ["DejaVu Serif", "Times New Roman", "Computer Modern Roman"],
         "mathtext.fontset": "stix",
-        "font.size": 10.0,
-        "axes.titlesize": 11.0,
-        "axes.titlepad": 9.0,
-        "axes.labelsize": 10.5,
-        "axes.labelcolor": "#222222",
+        "font.size": 11.5,
+        "axes.titlesize": 12.5,
+        "axes.titleweight": "bold",
+        "axes.titlepad": 10.0,
+        "axes.labelsize": 11.5,
+        "axes.labelcolor": "#1f2937",
         "axes.titlecolor": "#111111",
-        "xtick.labelsize": 9.5,
-        "ytick.labelsize": 9.5,
-        "legend.fontsize": 9.0,
+        "xtick.labelsize": 10.5,
+        "ytick.labelsize": 10.5,
+        "legend.fontsize": 10.0,
         "legend.frameon": False,
-        "axes.linewidth": 0.7,
-        "axes.edgecolor": "#444444",
+        "axes.linewidth": 0.9,
+        "axes.edgecolor": "#334155",
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.grid": False,
         "xtick.direction": "out",
         "ytick.direction": "out",
-        "xtick.color": "#444444",
-        "ytick.color": "#444444",
-        "xtick.major.width": 0.7,
-        "ytick.major.width": 0.7,
-        "xtick.major.size": 3.5,
-        "ytick.major.size": 3.5,
+        "xtick.color": "#334155",
+        "ytick.color": "#334155",
+        "xtick.major.width": 0.85,
+        "ytick.major.width": 0.85,
+        "xtick.major.size": 4.2,
+        "ytick.major.size": 4.2,
         "figure.facecolor": "white",
         "axes.facecolor": "white",
         "savefig.facecolor": "white",
         "savefig.dpi": 300,
         "savefig.bbox": "tight",
-        "savefig.pad_inches": 0.06,
+        "savefig.pad_inches": 0.08,
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
     })
 
 
-def style_axes(ax: plt.Axes, grid_axis: str | None = "y", offset_spines: bool = True) -> None:
+def style_axes(ax: plt.Axes, grid_axis: str | None = "y", offset_spines: bool = False) -> None:
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     for side in ("bottom", "left"):
         if ax.spines[side].get_visible():
-            ax.spines[side].set_color("#444444")
-            ax.spines[side].set_linewidth(0.7)
+            ax.spines[side].set_color("#334155")
+            ax.spines[side].set_linewidth(0.9)
             if offset_spines:
                 ax.spines[side].set_position(("outward", 4))
     ax.set_axisbelow(True)
     ax.grid(False)
     if grid_axis in ("x", "y", "both"):
-        ax.grid(True, axis=grid_axis, color="#cccccc", linewidth=0.45, alpha=0.55, linestyle="-")
+        ax.grid(True, axis=grid_axis, color="#e2e8f0", linewidth=0.65, alpha=0.8, linestyle=":")
 
 
 def geomean(vals: list[float] | np.ndarray) -> float:
@@ -364,7 +365,7 @@ def plot_density_bounds_overview(
     ax1.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax1.set_xlabel(f"Matrix percentile rank sorted by ceiling ($N = {n}$)")
     ax1.set_ylabel(rf"Block fill density $\delta_{{{b}\times {b}}}$")
-    ax1.set_title(r"(a) Achieved Density vs. Feasible & Utopian Ceilings", loc="left", fontsize=10.5)
+    ax1.set_title(r"(a) Achieved Density vs. Feasible & Utopian Ceilings", loc="left", fontsize=12.0, fontweight="bold")
 
     # =========================================================================
     # Panel (b): Degree-Stratified Tufte Dumbbell (Orig -> HALO -> Ceiling)
@@ -445,7 +446,7 @@ def plot_density_bounds_overview(
     ax2.set_ylim(y_pos[-1] - 0.65, y_pos[0] + 0.72)
     ax2.set_xticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax2.set_xlabel(rf"Geometric mean density $\delta_{{{b}\times {b}}}$ (IQR bars)")
-    ax2.set_title(r"(b) Density Recovery by Mean Degree $\bar{d}$", loc="left", fontsize=10.5)
+    ax2.set_title(r"(b) Density Recovery by Mean Degree $\bar{d}$", loc="left", fontsize=12.0, fontweight="bold")
 
     # Minimal inline symbol key at top of panel (b)
     key_y = y_pos[0] + 0.47
@@ -520,7 +521,7 @@ def plot_block_count_parity(records: list[dict], out_dir: Path, b: int = 8) -> N
     ax.scatter([], [], s=18, color=C_HALO, alpha=0.7, label=rf"vs. $B_{{\min}}(\mathcal{{T}}_C)$, $\bar{{d}}<32$ (all med. $\Psi={med_c:.2f}$×)")
     if hi_m.any():
         ax.scatter([], [], s=22, color=C_CEIL, label=rf"vs. $B_{{\min}}(\mathcal{{T}}_C)$, $\bar{{d}}\geq 32$ (med. $\Psi={med_c_hi:.2f}$×)")
-    ax.legend(loc="lower right", handletextpad=0.3, borderaxespad=0.6, fontsize=8.4)
+    ax.legend(loc="lower right", handletextpad=0.35, borderaxespad=0.6, fontsize=10.0)
 
     ax.set_xscale("log")
     ax.set_yscale("log")
@@ -528,7 +529,7 @@ def plot_block_count_parity(records: list[dict], out_dir: Path, b: int = 8) -> N
     ax.set_ylim(lo, hi)
     ax.set_xlabel(rf"Lower bound block count ($B_{{\mathrm{{utopian}}}}$ or $B_{{\min}}(\mathcal{{T}}_C)$, $H\!=\!W\!=\!{b}$)")
     ax.set_ylabel(rf"HALO non-zero blocks $\mathrm{{nnzb}}_{{{b}\times {b}}}$")
-    ax.set_title(rf"Achieved Blocks vs. Packing Lower Bounds ($N={len(records)}$)", loc="left", fontsize=10.5, pad=11)
+    ax.set_title(rf"Achieved Blocks vs. Packing Lower Bounds ($N={len(records)}$)", loc="left", fontsize=12.0, fontweight="bold", pad=11)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in ("pdf", "png"):
@@ -715,7 +716,7 @@ def plot_algorithm_comparison(
             lbl_obj.set_color(C_HALO)
     ax1.set_ylim(y_pos[-1] - 0.65, y_pos[0] + 1.35)
     ax1.set_xlabel(rf"Geometric mean density $\delta_{{{b}\times {b}}}$ (log scale, bars: IQR)")
-    ax1.set_title(rf"(a) Algorithm Density vs. Bounds ($N={n}$ common)", loc="left", fontsize=10.5)
+    ax1.set_title(rf"(a) Algorithm Density vs. Bounds ($N={n}$ common)", loc="left", fontsize=12.0, fontweight="bold")
 
     # =========================================================================
     # Panel (b): Rank-Ordered Rolling Median Profile (HALO vs. Key Baselines)
@@ -759,7 +760,7 @@ def plot_algorithm_comparison(
     ax2.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     ax2.set_xlabel(rf"Matrix percentile rank sorted by ceiling ($N={n}$)")
     ax2.set_ylabel(rf"Rolling-median density $\delta_{{{b}\times {b}}}$")
-    ax2.set_title("(b) Density Profile: HALO vs. Key Baselines", loc="left", fontsize=10.5)
+    ax2.set_title("(b) Density Profile: HALO vs. Key Baselines", loc="left", fontsize=12.0, fontweight="bold")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in ("pdf", "png"):
